@@ -184,8 +184,6 @@ if(WIN32 AND NSTU_ENABLE_PACKAGING)
         install(TARGETS nstu-service nstu-agent
             RUNTIME DESTINATION client
             COMPONENT client)
-        install(FILES packaging/uninstall-client-service.ps1
-            DESTINATION client COMPONENT client)
         # The client-side exam host loads these files from the installed
         # package. Keep the documentation copy below as well so technicians
         # can inspect the schema and sample without opening the client binary
@@ -221,13 +219,12 @@ if(WIN32 AND NSTU_ENABLE_PACKAGING)
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/test-update-cycle.ps1"
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/stage-exam-package.ps1"
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/test-exam-package-staging.ps1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/stage-uninstall.ps1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/finalize-uninstall.ps1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/uninstall-server.ps1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/uninstall-client-service.ps1"
         DESTINATION docs/deployment
         COMPONENT docs)
-    install(FILES
-        packaging/stage-uninstall.ps1
-        packaging/finalize-uninstall.ps1
-        packaging/uninstall-server.ps1
-        DESTINATION docs/deployment COMPONENT uninstall)
     if(NSTU_BUILD_TESTS)
         find_program(NSTU_POWERSHELL_EXECUTABLE NAMES pwsh powershell REQUIRED)
         add_test(NAME nstu.installer_firewall_uninstall_contract
@@ -252,6 +249,7 @@ if(WIN32 AND NSTU_ENABLE_PACKAGING)
         COMPONENT docs)
 
     set(NSTU_UNIFIED_STAGE_DIR "${CMAKE_BINARY_DIR}/unified-installer-stage")
+    set(NSTU_PACKAGING_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/packaging")
     set(NSTU_UNIFIED_INSTALLER
         "${CMAKE_BINARY_DIR}/nstu-${PROJECT_VERSION}${NSTU_INSTALLER_FILE_SUFFIX}-setup.exe")
     set(NSTU_PACKAGE_INSTALL_CONFIG "Release" CACHE STRING

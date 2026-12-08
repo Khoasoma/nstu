@@ -214,29 +214,37 @@ foreach ($name in @('uninstall-client-service.ps1', 'uninstall-server.ps1')) {
     $remainingPath = ''
     $testProcesses = @()
     $serviceResults = @{ 'nstu-service' = 1060; 'NSTUClientService' = 1060 }
-    foreach ($name in @('client', 'server', 'diagnostics')) {
-        $remainingPath = 'C:\NSTU\' + $name
-        Assert-Condition (Test-CleanupRejected) "Finalizer refuses remaining $name files"
-    }
-    $remainingPath = ''
-    foreach ($name in @('nstu-service', 'NSTUClientService')) {
-        foreach ($status in @(0, 1072, 5)) {
-            $serviceResults[$name] = $status
-            Assert-Condition (Test-CleanupRejected) "Finalizer refuses $name query status $status"
+    $queryException = $null
+    $queryFailure = $false
+    $filterResult = $null
+    $savedLastExitCode = $global:LASTEXITCODE
+    try {
+        foreach ($name in @('client', 'server', 'diagnostics')) {
+            $remainingPath = 'C:\NSTU\' + $name
+            Assert-Condition (Test-CleanupRejected) "Finalizer refuses remaining $name files"
         }
-        $serviceResults[$name] = 1060
-    }
-    Assert-Condition (-not (Test-CleanupRejected)) 'Finalizer accepts verified payload and service absence'
-    foreach ($case in @(
-        @('C:\NSTU\client\nstu-agent.exe', $true),
-        @('C:\NSTU-backup\server\nstu-server.exe', $false),
-        @('', $true)
-    )) {
-        $testProcess = [pscustomobject]@{ Id = 123; Path = $case[0] }
-        $testProcess | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
-        $testProcesses = @($testProcess)
-        Assert-Condition ((Test-CleanupRejected) -eq $case[1]) `
-            "Finalizer process check: '$($case[0])' rejected=$($case[1])"
+        $remainingPath = ''
+        foreach ($name in @('nstu-service', 'NSTUClientService')) {
+            foreach ($status in @(0, 1072, 5)) {
+                $serviceResults[$name] = $status
+                Assert-Condition (Test-CleanupRejected) "Finalizer refuses $name query status $status"
+            }
+            $serviceResults[$name] = 1060
+        }
+        Assert-Condition (-not (Test-CleanupRejected)) 'Finalizer accepts verified payload and service absence'
+        foreach ($case in @(
+            @('C:\NSTU\client\nstu-agent.exe', $true),
+            @('C:\NSTU-backup\server\nstu-server.exe', $false),
+            @('', $true)
+        )) {
+            $testProcess = [pscustomobject]@{ Id = 123; Path = $case[0] }
+            $testProcess | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            $testProcesses = @($testProcess)
+            Assert-Condition ((Test-CleanupRejected) -eq $case[1]) `
+                "Finalizer process check: '$($case[0])' rejected=$($case[1])"
+        }
+    } finally {
+        $global:LASTEXITCODE = if ($null -eq $savedLastExitCode) { 0 } else { $savedLastExitCode }
     }
     foreach ($case in @(
         @($false, $false, $false, $false),

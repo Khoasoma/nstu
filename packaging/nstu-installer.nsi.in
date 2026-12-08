@@ -33,6 +33,7 @@ Var UninstallPending
 Var UninstallPowerShell
 
 !define STAGE "@NSTU_UNIFIED_STAGE_DIR@"
+!define PACKAGING_DIR "@NSTU_PACKAGING_SOURCE_DIR@"
 !define INTERNAL_TEST_BUILD @NSTU_INTERNAL_TEST_BUILD_VALUE@
 !define DEV_UNPROTECTED_BUILD @NSTU_DEV_UNPROTECTED_EXAM_VALUE@
 
@@ -548,11 +549,6 @@ nstu_client_done:
 SectionEnd
 
 Section -Finish
-  SetOutPath "$INSTDIR\docs\deployment"
-  File "${STAGE}\docs\deployment\stage-uninstall.ps1"
-  File "${STAGE}\docs\deployment\finalize-uninstall.ps1"
-  File "${STAGE}\docs\deployment\uninstall-server.ps1"
-  SetOutPath "$INSTDIR"
   WriteRegStr HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NSTU" "Publisher" "Project NSTU"
   WriteRegStr HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NSTU" "UninstallString" '"$INSTDIR\\Uninstall.exe"'
   StrCmp $Role "Client" 0 nstu_finish_done
@@ -618,8 +614,8 @@ nstu_uninit_parameters_done:
   ; Run helpers from the temporary uninstaller, outside the directories being removed.
   InitPluginsDir
   SetOutPath "$PLUGINSDIR\NSTU-Uninstall"
-  File "${STAGE}\docs\deployment\stage-uninstall.ps1"
-  File "${STAGE}\docs\deployment\finalize-uninstall.ps1"
+  File "${PACKAGING_DIR}\stage-uninstall.ps1"
+  File "${PACKAGING_DIR}\finalize-uninstall.ps1"
   Call un.StageUninstall
 FunctionEnd
 
