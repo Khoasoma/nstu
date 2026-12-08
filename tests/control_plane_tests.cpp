@@ -162,7 +162,7 @@ void change_key(nstu::security::KeyStore& store, KeyChange change,
     if (change == KeyChange::revoke) {
         assert(store.revoke(id, 1));
     } else if (change == KeyChange::rotate) {
-        assert(store.rotate(id, replacement) == 2);
+        assert(store.rotate(id, replacement) == 2u);
     } else {
         const nstu::security::KeyRecord record{
             .client_id = id, .key_id = 1,
@@ -372,7 +372,7 @@ void test_repairing_disconnects_old_key() {
     const auto accepted = receive_frame(pairing_socket);
     assert(accepted && accepted->envelope.type == nstu::protocol::CommandType::pairing_accept);
     const auto accept = nstu::pairing::decode_pairing_accept(accepted->payload);
-    assert(accept && accept->key_id == 2);
+    assert(accept && accept->key_id == 2u);
     assert(nstu::pairing::verify_confirmation_tag(
         *secrets, *transcript, nstu::pairing::ConfirmationRole::server, accept->server_tag));
     assert(wait_until([&] { return plane.authenticated_client_count() == 0; }));
