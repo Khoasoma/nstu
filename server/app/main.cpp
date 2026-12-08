@@ -24,10 +24,8 @@
 #endif
 
 #include <d3d11.h>
-#include <d3dcompiler.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
-#include <windowsx.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
@@ -40,6 +38,13 @@
 #include "interim_presentation.hpp"
 #include "brand_image.hpp"
 #include "focus_stream_observer.hpp"
+#include "snapshot_workers.hpp"
+#define NSTU_ENABLE_SERVER_DIAGNOSTICS_HOST
+#include "server_diagnostics.hpp"
+#undef NSTU_ENABLE_SERVER_DIAGNOSTICS_HOST
+#define NSTU_ENABLE_REMOTE_WINDOW_HOST
+#include "remote_window.hpp"
+#undef NSTU_ENABLE_REMOTE_WINDOW_HOST
 #include "pairing_request_view.hpp"
 #include "exam_fleet_presentation.hpp"
 #include "exam_digest.hpp"
@@ -62,6 +67,9 @@
 #include <deque>
 #include <iomanip>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <span>
 #include <string>
@@ -83,6 +91,22 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 
 namespace {
 
+using nstu::server_app::DiagnosticEvent;
+using nstu::server_app::GraphicsReport;
+using nstu::server_app::load_telemetry_policy;
+using nstu::server_app::save_telemetry_policy;
+using nstu::server_app::telemetry_severity;
+using nstu::server_app::hresult_text;
+using nstu::server_app::is_device_loss_hresult;
+using nstu::server_app::diagnostics_text;
+using nstu::server_app::wide_to_utf8;
+using nstu::server_app::refresh_graphics_report;
+using nstu::server_app::make_telemetry_report;
+using nstu::server_app::local_server_name;
+using nstu::server_app::load_room_name;
+using nstu::server_app::format_grouped_sas_code;
+using nstu::server_app::copy_bounded_cstr;
+
 Microsoft::WRL::ComPtr<ID3D11Device> g_device;
 Microsoft::WRL::ComPtr<ID3D11DeviceContext> g_context;
 Microsoft::WRL::ComPtr<IDXGISwapChain> g_swap_chain;
@@ -96,11 +120,16 @@ bool g_dark_mode = false;
 // Display-DPI scale factor (1.0 == 96 DPI). All style metrics and font sizes
 // are authored at 96 DPI and multiplied by this so the UI stays crisp and
 // correctly sized on high-DPI screens instead of being bitmap-scaled by Windows.
+float g_native_dpi_scale = 1.0f;
+float g_manual_zoom = 1.0f;
 float g_ui_scale = 1.0f;
-bool g_ui_scale_overridden = false;
 int g_reading_preset = 0;
 bool g_fonts_reload_requested = false;
 bool g_system_fonts_available = true;
+void update_ui_scale() {
+    g_ui_scale = nstu::ui::layout::effective_scale(g_native_dpi_scale, g_manual_zoom);
+    g_fonts_reload_requested = true;
+}
 #if NSTU_DEV_UNPROTECTED_EXAM
 constexpr bool k_unprotected_build = true;
 #else
@@ -155,23 +184,7 @@ enum SettingsKey : accessibility::Key {
 
 bool g_graphics_debug = false;
 bool g_graphics_device_lost = false;
-
-struct DiagnosticEvent {
-    std::string timestamp;
-    std::string severity;
-    std::string source;
-    std::string message;
-};
-
-struct GraphicsReport {
-    std::vector<std::string> adapters;
-    std::string selected_adapter;
-    std::string selected_vendor;
-    std::string feature_level;
-    std::string device_mode;
-    std::string desktop_duplication;
-    std::string h264_encoders;
-};
+nstu::server_app::RemoteControlWindow g_remote_window_host;
 
 std::deque<DiagnosticEvent> g_diagnostics;
 GraphicsReport g_graphics_report;
@@ -180,103 +193,8 @@ std::deque<nstu::telemetry::Event> g_telemetry_events;
 std::atomic_bool g_telemetry_error_prompt_requested = false;
 std::atomic_bool g_telemetry_error_prompt_armed = false;
 
-constexpr wchar_t kServerSettingsKey[] = L"Software\\NSTU\\Server";
-constexpr wchar_t kTelemetryEnabledValue[] = L"TelemetryEnabled";
-constexpr wchar_t kTelemetryPromptValue[] = L"TelemetryPromptOnError";
 constexpr wchar_t kDiagnosticIssueUrl[] =
     L"https://github.com/Khoasoma/nstu/issues/new?template=sanitized-diagnostic.yml";
-
-class RegistryKey final {
-public:
-    RegistryKey() = default;
-    ~RegistryKey() {
-        if (key_ != nullptr) {
-            RegCloseKey(key_);
-        }
-    }
-    RegistryKey(const RegistryKey&) = delete;
-    RegistryKey& operator=(const RegistryKey&) = delete;
-
-    HKEY* put() noexcept { return &key_; }
-    HKEY get() const noexcept { return key_; }
-
-private:
-    HKEY key_ = nullptr;
-};
-
-bool read_server_setting(const wchar_t* name, bool fallback) noexcept {
-    DWORD value = 0;
-    DWORD bytes = sizeof(value);
-    const auto status = RegGetValueW(
-        HKEY_CURRENT_USER, kServerSettingsKey, name, RRF_RT_REG_DWORD,
-        nullptr, &value, &bytes);
-    return status == ERROR_SUCCESS ? value != 0 : fallback;
-}
-
-nstu::telemetry::ConsentPolicy load_telemetry_policy() noexcept {
-    nstu::telemetry::ConsentPolicy policy;
-    policy.collect_in_background =
-        read_server_setting(kTelemetryEnabledValue, false);
-    policy.prompt_on_error = policy.collect_in_background &&
-        read_server_setting(kTelemetryPromptValue, false);
-    return policy;
-}
-
-bool save_telemetry_policy(
-    const nstu::telemetry::ConsentPolicy& policy) noexcept {
-    const DWORD previous_prompt =
-        read_server_setting(kTelemetryPromptValue, false) ? 1u : 0u;
-    RegistryKey key;
-    DWORD disposition = 0;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kServerSettingsKey, 0, nullptr,
-                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr,
-                        key.put(), &disposition) != ERROR_SUCCESS) {
-        return false;
-    }
-    (void)disposition;
-    const DWORD enabled = policy.collect_in_background ? 1u : 0u;
-    const DWORD prompt = policy.collect_in_background && policy.prompt_on_error
-        ? 1u : 0u;
-    if (RegSetValueExW(key.get(), kTelemetryPromptValue, 0, REG_DWORD,
-                       reinterpret_cast<const BYTE*>(&prompt),
-                       sizeof(prompt)) != ERROR_SUCCESS) {
-        return false;
-    }
-    if (RegSetValueExW(key.get(), kTelemetryEnabledValue, 0, REG_DWORD,
-                       reinterpret_cast<const BYTE*>(&enabled),
-                       sizeof(enabled)) == ERROR_SUCCESS) {
-        return true;
-    }
-    (void)RegSetValueExW(key.get(), kTelemetryPromptValue, 0, REG_DWORD,
-                         reinterpret_cast<const BYTE*>(&previous_prompt),
-                         sizeof(previous_prompt));
-    return false;
-}
-
-nstu::telemetry::Severity telemetry_severity(
-    std::string_view severity) noexcept {
-    if (severity == "error") {
-        return nstu::telemetry::Severity::error;
-    }
-    if (severity == "warning") {
-        return nstu::telemetry::Severity::warning;
-    }
-    return nstu::telemetry::Severity::information;
-}
-
-std::string hresult_text(HRESULT result) {
-    std::ostringstream stream;
-    stream << "0x" << std::uppercase << std::hex
-           << static_cast<unsigned long>(result);
-    return stream.str();
-}
-
-bool is_device_loss_hresult(HRESULT result) noexcept {
-    return result == DXGI_ERROR_DEVICE_REMOVED ||
-           result == DXGI_ERROR_DEVICE_RESET ||
-           result == DXGI_ERROR_DEVICE_HUNG ||
-           result == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
-}
 
 void record_diagnostic(const char* severity, const char* source,
                        const std::string& message) {
@@ -310,143 +228,6 @@ void record_operation_failure(const char* source, std::string_view operation,
         message += error;
     }
     record_diagnostic("warning", source, message);
-}
-
-std::wstring diagnostics_text() {
-    std::wstring text = L"NSTU graphics initialization failed.\n\n";
-    for (const auto& event : g_diagnostics) {
-        const int length = MultiByteToWideChar(
-            CP_UTF8, 0, event.message.c_str(), -1, nullptr, 0);
-        std::wstring message;
-        if (length > 1) {
-            message.resize(static_cast<std::size_t>(length));
-            MultiByteToWideChar(CP_UTF8, 0, event.message.c_str(), -1,
-                                message.data(), length);
-            message.resize(static_cast<std::size_t>(length - 1));
-        }
-        text += L"[" + std::wstring(event.severity.begin(),
-                                     event.severity.end()) + L"] " +
-                std::wstring(event.source.begin(), event.source.end()) +
-                L": " + message + L"\n";
-    }
-    return text;
-}
-
-const char* vendor_name(UINT vendor_id) {
-    switch (vendor_id) {
-    case 0x10DE: return "NVIDIA";
-    case 0x1002: return "AMD";
-    case 0x8086: return "Intel";
-    case 0x1414: return "Microsoft";
-    default: return "Unknown";
-    }
-}
-
-std::string wide_to_utf8(const wchar_t* text) {
-    if (text == nullptr || *text == L'\0') return {};
-    const int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0,
-                                           nullptr, nullptr);
-    if (length <= 1) return {};
-    std::string result(static_cast<std::size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), length,
-                        nullptr, nullptr);
-    result.resize(static_cast<std::size_t>(length - 1));
-    return result;
-}
-
-void refresh_graphics_report() {
-    g_graphics_report = {};
-    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-    HRESULT result = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-    if (FAILED(result)) {
-        record_diagnostic("error", "DXGI", "CreateDXGIFactory1 failed " +
-            hresult_text(result));
-        return;
-    }
-    for (UINT index = 0;; ++index) {
-        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        result = factory->EnumAdapters1(index, &adapter);
-        if (result == DXGI_ERROR_NOT_FOUND) break;
-        if (FAILED(result)) {
-            record_diagnostic("warning", "DXGI", "EnumAdapters1 failed " +
-                hresult_text(result));
-            break;
-        }
-        DXGI_ADAPTER_DESC1 description{};
-        if (FAILED(adapter->GetDesc1(&description))) continue;
-        std::ostringstream line;
-        line << wide_to_utf8(description.Description) << " | "
-             << vendor_name(description.VendorId) << " | "
-             << (description.DedicatedVideoMemory / (1024u * 1024u))
-             << " MB VRAM";
-        if ((description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
-            line << " | software";
-        }
-        g_graphics_report.adapters.push_back(line.str());
-    }
-    if (!g_graphics_report.adapters.empty()) {
-        record_diagnostic("info", "DXGI", "Enumerated " +
-            std::to_string(g_graphics_report.adapters.size()) + " adapter(s)");
-    }
-
-    if (g_device) {
-        D3D_FEATURE_LEVEL level = g_device->GetFeatureLevel();
-        std::ostringstream feature;
-        switch (level) {
-        case D3D_FEATURE_LEVEL_11_1: feature << "11.1"; break;
-        case D3D_FEATURE_LEVEL_11_0: feature << "11.0"; break;
-        case D3D_FEATURE_LEVEL_10_1: feature << "10.1"; break;
-        case D3D_FEATURE_LEVEL_10_0: feature << "10.0"; break;
-        default: feature << "unknown"; break;
-        }
-        g_graphics_report.feature_level = feature.str();
-        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
-        if (SUCCEEDED(g_device.As(&dxgi_device))) {
-            Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-            if (SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {
-                DXGI_ADAPTER_DESC description{};
-                if (SUCCEEDED(adapter->GetDesc(&description))) {
-                    g_graphics_report.selected_adapter =
-                        wide_to_utf8(description.Description);
-                    g_graphics_report.selected_vendor =
-                        vendor_name(description.VendorId);
-                    g_graphics_report.device_mode =
-                        g_graphics_report.device_mode.empty()
-                            ? "Hardware" : g_graphics_report.device_mode;
-                }
-                Microsoft::WRL::ComPtr<IDXGIOutput> output;
-                if (SUCCEEDED(adapter->EnumOutputs(0, &output))) {
-                    Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
-                    if (SUCCEEDED(output.As(&output1))) {
-                        Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication;
-                        const HRESULT duplicate_result =
-                            output1->DuplicateOutput(g_device.Get(), &duplication);
-                        g_graphics_report.desktop_duplication =
-                            SUCCEEDED(duplicate_result) ? "Available"
-                                                        : "Unavailable (" +
-                            hresult_text(duplicate_result) + ")";
-                    }
-                }
-            }
-        }
-    }
-    HRESULT mf_result = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-    UINT32 encoder_count = 0;
-    if (SUCCEEDED(mf_result)) {
-        IMFActivate** activates = nullptr;
-        MFT_REGISTER_TYPE_INFO output_type{MFMediaType_Video,
-                                           MFVideoFormat_H264};
-        const HRESULT enum_result = MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-            nullptr, &output_type, &activates, &encoder_count);
-        if (FAILED(enum_result)) encoder_count = 0;
-        if (activates != nullptr) {
-            for (UINT32 i = 0; i < encoder_count; ++i) activates[i]->Release();
-            CoTaskMemFree(activates);
-        }
-        MFShutdown();
-    }
-    g_graphics_report.h264_encoders = std::to_string(encoder_count);
 }
 
 constexpr UINT kTrayMessage = WM_APP + 1;
@@ -568,6 +349,7 @@ struct DashboardState {
     bool room_profile_status_is_error = false;
     std::array<char, 96> client_filter{};
     std::array<char, 512> chat_input{};
+    bool focus_chat_input = false;
     std::array<char, nstu::exam::kMaximumExamControlPathBytes + 1>
         exam_package_root{};
     std::array<char, nstu::exam::kMaximumExamControlPackageIdBytes + 1>
@@ -605,6 +387,16 @@ struct DashboardState {
 const char* tr(const DashboardState& state, const char* english,
                const char* vietnamese) {
     return state.language == Language::vietnamese ? vietnamese : english;
+}
+
+void same_line_if_fits(float width) {
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right)
+        ImGui::SameLine();
+}
+
+void same_line_if_fits(const char* label) {
+    same_line_if_fits(ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f);
 }
 
 // A client has unread student chat when its current inbound count exceeds the
@@ -670,41 +462,6 @@ bool update_telemetry_policy(
     return true;
 }
 
-std::string client_count_bucket(std::size_t count) {
-    if (count == 0) return "0";
-    if (count <= 10) return "1-10";
-    if (count <= 25) return "11-25";
-    if (count <= 50) return "26-50";
-    return "51+";
-}
-
-std::string report_value(const std::string& value) {
-    return value.empty() ? "Unknown" : value;
-}
-
-nstu::telemetry::PublicReport make_telemetry_report(
-    const DashboardState& state, std::size_t client_count) {
-    nstu::telemetry::PublicReport report;
-    report.application = "NSTU Server";
-    report.version = NSTU_PROJECT_VERSION;
-    report.build_channel = NSTU_BUILD_CHANNEL;
-    report.fields = {
-        {"Graphics device mode", report_value(g_graphics_report.device_mode)},
-        {"Graphics adapter", report_value(g_graphics_report.selected_adapter)},
-        {"Graphics vendor", report_value(g_graphics_report.selected_vendor)},
-        {"D3D feature level", report_value(g_graphics_report.feature_level)},
-        {"Desktop Duplication",
-         report_value(g_graphics_report.desktop_duplication)},
-        {"Hardware H.264 encoders",
-         report_value(g_graphics_report.h264_encoders)},
-        {"Snapshot interval",
-         std::to_string(state.snapshot_interval_seconds) + " seconds"},
-        {"Known client count", client_count_bucket(client_count)},
-    };
-    report.events = g_telemetry_events;
-    return report;
-}
-
 void show_main_window(HWND window) {
     ShowWindow(window, SW_RESTORE);
     SetForegroundWindow(window);
@@ -754,17 +511,21 @@ void show_tray_menu(HWND window) {
 
 struct SnapshotTexture {
     nstu::server::SnapshotGenerationGate generation_gate;
+    std::uint64_t uploaded_generation = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
 };
 
 std::unordered_map<std::uint64_t, SnapshotTexture> g_snapshot_textures;
+nstu::server_app::SnapshotDecodeCoordinator g_snapshot_decoder;
 
 void invalidate_snapshot_textures() noexcept {
+    g_snapshot_decoder.clear();
     for (auto& [client_id, texture] : g_snapshot_textures) {
         (void)client_id;
         texture.generation_gate.reset();
+        texture.uploaded_generation = 0;
         texture.width = 0;
         texture.height = 0;
         texture.view.Reset();
@@ -790,6 +551,7 @@ void create_render_target() {
 
 bool create_device(HWND window) {
     g_graphics_device_lost = true;
+    g_remote_window_host.reset_graphics_resources();
     g_brand_image.reset();
     invalidate_snapshot_textures();
     DXGI_SWAP_CHAIN_DESC description{};
@@ -870,46 +632,22 @@ bool create_device(HWND window) {
     if (!created) return false;
     create_render_target();
     if (!g_render_target) return false;
+    if (g_remote_window_host.window() != nullptr &&
+        !g_remote_window_host.bind_graphics_resources(g_device.Get(), g_context.Get())) {
+        record_diagnostic("warning", "D3D11", "Remote graphics recreation failed");
+    }
     g_graphics_device_lost = false;
     const HRESULT brand_result = g_brand_image.load(g_device.Get());
     if (FAILED(brand_result)) {
         record_diagnostic("warning", "Brand", "Bundled logo unavailable " +
             hresult_text(brand_result));
     }
-    refresh_graphics_report();
+    refresh_graphics_report(g_graphics_report, g_device, record_diagnostic);
     return true;
 }
 
-// ---- Separate remote-control window (Part C) ------------------------------
-// An independent top-level window that shows the controlled client's live
-// stream and forwards mouse/keyboard as RemoteInputPacket. It shares the main
-// D3D11 device through a second swap chain plus a tiny texture-blit pipeline,
-// so the Focus view stays display-only (plus annotation) with no embedded
-// remote input. All access happens on the UI thread: the window is created,
-// pumped, rendered, and torn down from the main loop's single thread.
-struct RemoteImageRect {
-    float x = 0.0f;
-    float y = 0.0f;
-    float w = 0.0f;
-    float h = 0.0f;
-};
-
-HWND g_remote_window = nullptr;
-Microsoft::WRL::ComPtr<IDXGISwapChain> g_remote_swap_chain;
-Microsoft::WRL::ComPtr<ID3D11RenderTargetView> g_remote_render_target;
-Microsoft::WRL::ComPtr<ID3D11VertexShader> g_remote_vertex_shader;
-Microsoft::WRL::ComPtr<ID3D11PixelShader> g_remote_pixel_shader;
-Microsoft::WRL::ComPtr<ID3D11SamplerState> g_remote_sampler;
-// A second, point-filtered sampler used only when the remote window is enlarged
-// past the 720p stream. Bilinear upscaling blurs small text; nearest keeps it
-// crisp. Downscaling still uses the linear sampler to avoid aliasing.
-Microsoft::WRL::ComPtr<ID3D11SamplerState> g_remote_sampler_point;
-std::uint64_t g_remote_target_client = 0;
-nstu::server::ServerControlPlane* g_remote_control_plane = nullptr;
-RemoteImageRect g_remote_image_rect;
-std::atomic_bool g_remote_close_pending{false};
-bool g_remote_class_registered = false;
 std::unique_ptr<nstu::server::RemoteSessionProcess> g_remote_session;
+bool g_remote_session_stop_dispatched = false;
 bool g_use_legacy_remote = false;
 
 std::filesystem::path default_remote_viewer_path() {
@@ -951,362 +689,6 @@ std::filesystem::path default_remote_viewer_path() {
 void apply_dashboard_style(bool dark_mode);
 void load_dashboard_fonts();
 
-void apply_suggested_dpi_rect(HWND window, LPARAM lparam) {
-    const auto* suggested = reinterpret_cast<const RECT*>(lparam);
-    if (suggested == nullptr) {
-        return;
-    }
-    SetWindowPos(window, nullptr, suggested->left, suggested->top,
-                 suggested->right - suggested->left,
-                 suggested->bottom - suggested->top,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-bool ensure_remote_pipeline() {
-    if (g_remote_vertex_shader && g_remote_pixel_shader && g_remote_sampler &&
-        g_remote_sampler_point) {
-        return true;
-    }
-    if (!g_device) {
-        return false;
-    }
-    static const char kVertexShader[] =
-        "struct VSOut{float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};"
-        "VSOut main(uint id:SV_VertexID){VSOut o;"
-        "float2 uv=float2((id<<1)&2,id&2);o.uv=uv;"
-        "o.pos=float4(uv*float2(2,-2)+float2(-1,1),0,1);return o;}";
-    static const char kPixelShader[] =
-        "Texture2D tex:register(t0);SamplerState smp:register(s0);"
-        "float4 main(float4 pos:SV_POSITION,float2 uv:TEXCOORD0):SV_TARGET"
-        "{return tex.Sample(smp,uv);}";
-    Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
-    Microsoft::WRL::ComPtr<ID3DBlob> ps_blob;
-    Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    HRESULT hr = D3DCompile(kVertexShader, sizeof(kVertexShader) - 1, "remote_vs",
-                            nullptr, nullptr, "main", "vs_4_0", 0, 0, &vs_blob,
-                            &errors);
-    if (FAILED(hr)) {
-        record_diagnostic("error", "D3D11",
-                          "Remote vertex shader compile failed " + hresult_text(hr));
-        return false;
-    }
-    hr = D3DCompile(kPixelShader, sizeof(kPixelShader) - 1, "remote_ps", nullptr,
-                    nullptr, "main", "ps_4_0", 0, 0, &ps_blob, &errors);
-    if (FAILED(hr)) {
-        record_diagnostic("error", "D3D11",
-                          "Remote pixel shader compile failed " + hresult_text(hr));
-        return false;
-    }
-    if (FAILED(g_device->CreateVertexShader(vs_blob->GetBufferPointer(),
-                                            vs_blob->GetBufferSize(), nullptr,
-                                            &g_remote_vertex_shader)) ||
-        FAILED(g_device->CreatePixelShader(ps_blob->GetBufferPointer(),
-                                           ps_blob->GetBufferSize(), nullptr,
-                                           &g_remote_pixel_shader))) {
-        g_remote_vertex_shader.Reset();
-        g_remote_pixel_shader.Reset();
-        return false;
-    }
-    D3D11_SAMPLER_DESC sampler_desc{};
-    sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampler_desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
-    if (FAILED(g_device->CreateSamplerState(&sampler_desc, &g_remote_sampler))) {
-        return false;
-    }
-    sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-    if (FAILED(g_device->CreateSamplerState(&sampler_desc,
-                                            &g_remote_sampler_point))) {
-        return false;
-    }
-    return true;
-}
-
-bool create_remote_render_target() {
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buffer;
-    if (!g_remote_swap_chain ||
-        FAILED(g_remote_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) {
-        return false;
-    }
-    return SUCCEEDED(g_device->CreateRenderTargetView(
-        back_buffer.Get(), nullptr, &g_remote_render_target));
-}
-
-void render_remote_window(ID3D11ShaderResourceView* srv, std::uint32_t tex_w,
-                          std::uint32_t tex_h) {
-    if (!g_remote_window || !g_remote_swap_chain || !g_remote_render_target ||
-        !g_context || g_graphics_device_lost) {
-        return;
-    }
-    RECT client{};
-    GetClientRect(g_remote_window, &client);
-    const float cw = static_cast<float>(client.right - client.left);
-    const float ch = static_cast<float>(client.bottom - client.top);
-    if (cw < 1.0f || ch < 1.0f) {
-        return;
-    }
-    // Letterbox the client's stream aspect into the window client area so the
-    // whole remote screen stays visible and input maps to the right pixels.
-    float iw = cw;
-    float ih = ch;
-    float ix = 0.0f;
-    float iy = 0.0f;
-    if (tex_w > 0 && tex_h > 0) {
-        const float ta = static_cast<float>(tex_w) / static_cast<float>(tex_h);
-        const float ca = cw / ch;
-        if (ca > ta) {
-            ih = ch;
-            iw = ch * ta;
-            ix = (cw - iw) * 0.5f;
-        } else {
-            iw = cw;
-            ih = cw / ta;
-            iy = (ch - ih) * 0.5f;
-        }
-    }
-    g_remote_image_rect = {ix, iy, iw, ih};
-    const float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    g_context->OMSetRenderTargets(1, g_remote_render_target.GetAddressOf(),
-                                  nullptr);
-    g_context->ClearRenderTargetView(g_remote_render_target.Get(), clear_color);
-    if (srv != nullptr && ensure_remote_pipeline()) {
-        D3D11_VIEWPORT viewport{};
-        viewport.TopLeftX = ix;
-        viewport.TopLeftY = iy;
-        viewport.Width = iw;
-        viewport.Height = ih;
-        viewport.MinDepth = 0.0f;
-        viewport.MaxDepth = 1.0f;
-        g_context->RSSetViewports(1, &viewport);
-        g_context->IASetInputLayout(nullptr);
-        g_context->IASetPrimitiveTopology(
-            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        g_context->VSSetShader(g_remote_vertex_shader.Get(), nullptr, 0);
-        g_context->PSSetShader(g_remote_pixel_shader.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* views[1] = {srv};
-        g_context->PSSetShaderResources(0, 1, views);
-        // Enlarged past the source: nearest-filter keeps text crisp instead of
-        // blurring it. At or below native, linear avoids downscale aliasing.
-        const bool upscaling = tex_w > 0 && tex_h > 0 &&
-            (iw > static_cast<float>(tex_w) ||
-             ih > static_cast<float>(tex_h));
-        ID3D11SamplerState* sampler =
-            (upscaling ? g_remote_sampler_point : g_remote_sampler).Get();
-        g_context->PSSetSamplers(0, 1, &sampler);
-        g_context->Draw(3, 0);
-        ID3D11ShaderResourceView* null_views[1] = {nullptr};
-        g_context->PSSetShaderResources(0, 1, null_views);
-    }
-    (void)g_remote_swap_chain->Present(0, 0);
-}
-
-LRESULT CALLBACK remote_window_proc(HWND hwnd, UINT message, WPARAM wparam,
-                                    LPARAM lparam) {
-    switch (message) {
-    case WM_MOUSEMOVE:
-    case WM_LBUTTONDOWN:
-    case WM_LBUTTONUP:
-    case WM_RBUTTONDOWN:
-    case WM_RBUTTONUP: {
-        if (g_remote_control_plane != nullptr && g_remote_target_client != 0) {
-            const int mx = GET_X_LPARAM(lparam);
-            const int my = GET_Y_LPARAM(lparam);
-            const RemoteImageRect& rect = g_remote_image_rect;
-            float rx = 0.5f;
-            float ry = 0.5f;
-            if (rect.w <= 0.0f || rect.h <= 0.0f) {
-                return 0;
-            }
-            const bool inside =
-                static_cast<float>(mx) >= rect.x &&
-                static_cast<float>(mx) <= rect.x + rect.w &&
-                static_cast<float>(my) >= rect.y &&
-                static_cast<float>(my) <= rect.y + rect.h;
-            const bool release = message == WM_LBUTTONUP ||
-                                 message == WM_RBUTTONUP;
-            if (!inside && GetCapture() != hwnd && !release) {
-                // Letterbox bars are not part of the student's screen. Ignore
-                // an initial click/move there instead of clamping it to an edge
-                // and accidentally clicking the remote desktop.
-                return 0;
-            }
-            rx = std::clamp((static_cast<float>(mx) - rect.x) / rect.w,
-                            0.0f, 1.0f);
-            ry = std::clamp((static_cast<float>(my) - rect.y) / rect.h,
-                            0.0f, 1.0f);
-            nstu::wire::RemoteInputPacket packet{};
-            packet.input_type =
-                static_cast<std::uint8_t>(nstu::wire::RemoteInputType::mouse);
-            packet.flags =
-                static_cast<std::uint8_t>(
-                    nstu::wire::RemoteInputFlags::mouse_absolute) |
-                static_cast<std::uint8_t>(
-                    nstu::wire::RemoteInputFlags::mouse_normalized);
-            if (message == WM_LBUTTONDOWN) {
-                packet.flags |= static_cast<std::uint8_t>(
-                    nstu::wire::RemoteInputFlags::mouse_left_down);
-                SetCapture(hwnd);
-            } else if (message == WM_LBUTTONUP) {
-                packet.flags |= static_cast<std::uint8_t>(
-                    nstu::wire::RemoteInputFlags::mouse_left_up);
-                ReleaseCapture();
-            } else if (message == WM_RBUTTONDOWN) {
-                packet.flags |= static_cast<std::uint8_t>(
-                    nstu::wire::RemoteInputFlags::mouse_right_down);
-                SetCapture(hwnd);
-            } else if (message == WM_RBUTTONUP) {
-                packet.flags |= static_cast<std::uint8_t>(
-                    nstu::wire::RemoteInputFlags::mouse_right_up);
-                ReleaseCapture();
-            }
-            packet.x = static_cast<std::int32_t>(rx * 65535.0f);
-            packet.y = static_cast<std::int32_t>(ry * 65535.0f);
-            std::string ignored;
-            (void)g_remote_control_plane->send_remote_input(
-                g_remote_target_client, packet, &ignored);
-        }
-        return 0;
-    }
-    case WM_KEYDOWN:
-    case WM_KEYUP:
-    case WM_SYSKEYDOWN:
-    case WM_SYSKEYUP: {
-        if (g_remote_control_plane != nullptr && g_remote_target_client != 0) {
-            nstu::wire::RemoteInputPacket packet{};
-            packet.input_type =
-                static_cast<std::uint8_t>(nstu::wire::RemoteInputType::keyboard);
-            packet.virtual_key = static_cast<std::uint16_t>(wparam);
-            if (message == WM_KEYUP || message == WM_SYSKEYUP) {
-                packet.flags = static_cast<std::uint8_t>(
-                    nstu::wire::RemoteInputFlags::key_up);
-            }
-            std::string ignored;
-            (void)g_remote_control_plane->send_remote_input(
-                g_remote_target_client, packet, &ignored);
-        }
-        return 0;
-    }
-    case WM_DPICHANGED:
-        apply_suggested_dpi_rect(hwnd, lparam);
-        return 0;
-    case WM_SIZE:
-        if (g_remote_swap_chain && wparam != SIZE_MINIMIZED) {
-            g_remote_render_target.Reset();
-            (void)g_remote_swap_chain->ResizeBuffers(
-                0, LOWORD(lparam), HIWORD(lparam), DXGI_FORMAT_UNKNOWN, 0);
-            create_remote_render_target();
-        }
-        return 0;
-    case WM_CLOSE:
-        // Tear-down runs on the main loop (COM release + control-plane stop)
-        // rather than inside this synchronous window callback.
-        g_remote_close_pending.store(true);
-        return 0;
-    default:
-        break;
-    }
-    return DefWindowProcW(hwnd, message, wparam, lparam);
-}
-
-void close_remote_window(nstu::server::ServerControlPlane& control_plane) {
-    if (g_remote_target_client != 0) {
-        (void)control_plane.stop_remote_control(g_remote_target_client, nullptr);
-        g_remote_target_client = 0;
-    }
-    g_remote_render_target.Reset();
-    g_remote_swap_chain.Reset();
-    if (g_remote_window != nullptr) {
-        DestroyWindow(g_remote_window);
-        g_remote_window = nullptr;
-    }
-    g_remote_image_rect = {};
-    g_remote_close_pending.store(false);
-}
-
-bool open_remote_window(nstu::server::ServerControlPlane& control_plane,
-                        std::uint64_t client_id) {
-    if (!g_device || client_id == 0) {
-        return false;
-    }
-    g_remote_control_plane = &control_plane;
-    if (!ensure_remote_pipeline()) {
-        return false;
-    }
-    if (g_remote_window == nullptr) {
-        if (!g_remote_class_registered) {
-            WNDCLASSW window_class{};
-            window_class.lpfnWndProc = remote_window_proc;
-            window_class.hInstance = GetModuleHandleW(nullptr);
-            window_class.lpszClassName = L"NstuRemoteWindow";
-            window_class.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-            window_class.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-            RegisterClassW(&window_class);
-            g_remote_class_registered = true;
-        }
-        const float remote_scale = g_main_window != nullptr
-            ? ImGui_ImplWin32_GetDpiScaleForHwnd(g_main_window)
-            : g_ui_scale;
-        g_remote_window = CreateWindowW(
-            L"NstuRemoteWindow", L"NSTU Remote control", WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT, CW_USEDEFAULT,
-            static_cast<int>(1120.0f * remote_scale),
-            static_cast<int>(700.0f * remote_scale), nullptr, nullptr,
-            GetModuleHandleW(nullptr), nullptr);
-        if (g_remote_window == nullptr) {
-            return false;
-        }
-        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
-        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-        Microsoft::WRL::ComPtr<IDXGIFactory> factory;
-        if (FAILED(g_device.As(&dxgi_device)) ||
-            FAILED(dxgi_device->GetAdapter(&adapter)) ||
-            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
-            DestroyWindow(g_remote_window);
-            g_remote_window = nullptr;
-            return false;
-        }
-        DXGI_SWAP_CHAIN_DESC description{};
-        description.BufferCount = 2;
-        description.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        description.OutputWindow = g_remote_window;
-        description.SampleDesc.Count = 1;
-        description.Windowed = TRUE;
-        description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        if (FAILED(factory->CreateSwapChain(g_device.Get(), &description,
-                                            &g_remote_swap_chain)) ||
-            !create_remote_render_target()) {
-            g_remote_render_target.Reset();
-            g_remote_swap_chain.Reset();
-            DestroyWindow(g_remote_window);
-            g_remote_window = nullptr;
-            return false;
-        }
-        RECT client{};
-        GetClientRect(g_remote_window, &client);
-        g_remote_image_rect = {0.0f, 0.0f,
-                               static_cast<float>(client.right - client.left),
-                               static_cast<float>(client.bottom - client.top)};
-        ShowWindow(g_remote_window, SW_SHOW);
-    }
-    if (g_remote_target_client != 0 && g_remote_target_client != client_id) {
-        (void)control_plane.stop_remote_control(g_remote_target_client, nullptr);
-        g_remote_target_client = 0;
-    }
-    std::string error;
-    const bool ok = control_plane.start_remote_control(client_id, &error);
-    if (ok) {
-        g_remote_target_client = client_id;
-        SetForegroundWindow(g_remote_window);
-    } else {
-        record_operation_failure("RemoteControl", "Start command failed", error);
-    }
-    return ok;
-}
-
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
                              LPARAM lparam) {
     LRESULT accessibility_result = 0;
@@ -1317,6 +699,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
         g_settings_bridge->set_visible(wparam != 0 && !IsIconic(window));
     if (g_settings_bridge && message == WM_SIZE)
         g_settings_bridge->set_visible(IsWindowVisible(window) && wparam != SIZE_MINIMIZED);
+    if (message == WM_DPICHANGED) {
+        g_native_dpi_scale = static_cast<float>(HIWORD(wparam)) / 96.0f;
+        if (!(g_native_dpi_scale > 0.0f)) g_native_dpi_scale = 1.0f;
+        update_ui_scale();
+        nstu::server_app::apply_suggested_dpi_rect(window, lparam);
+        return 0;
+    }
     if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) {
         return 1;
     }
@@ -1352,15 +741,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
         }
         minimum->ptMinTrackSize.x = minimum_width;
         minimum->ptMinTrackSize.y = minimum_height;
-        return 0;
-    }
-    if (message == WM_DPICHANGED) {
-        if (!g_ui_scale_overridden) {
-            g_ui_scale = static_cast<float>(HIWORD(wparam)) / 96.0f;
-            if (!(g_ui_scale > 0.0f)) g_ui_scale = 1.0f;
-            if (g_imgui_ready) g_fonts_reload_requested = true;
-        }
-        apply_suggested_dpi_rect(window, lparam);
         return 0;
     }
     if (message == g_taskbar_created_message &&
@@ -1509,6 +889,22 @@ const char* client_status_label(nstu::server::ClientStatus status,
         return "Ngoại tuyến";
     }
     return "Không rõ";
+}
+
+const char* uwf_phase_label(nstu::control::UwfFleetPhase phase, const DashboardState& state) {
+    using Phase = nstu::control::UwfFleetPhase;
+    switch (phase) {
+    case Phase::idle: return tr(state, "Not configured", "Chưa cấu hình");
+    case Phase::requested: return tr(state, "Requested", "Đã yêu cầu");
+    case Phase::configuring: return tr(state, "Configuring", "Đang cấu hình");
+    case Phase::awaiting_restart: return tr(state, "Awaiting restart", "Chờ khởi động lại");
+    case Phase::restarting: return tr(state, "Restarting", "Đang khởi động lại");
+    case Phase::verifying: return tr(state, "Verifying", "Đang xác minh");
+    case Phase::verified_protected: return tr(state, "Protected", "Đã bảo vệ");
+    case Phase::failed: return tr(state, "Failed", "Thất bại");
+    case Phase::unsupported: return tr(state, "Unsupported", "Không hỗ trợ");
+    }
+    return tr(state, "Unknown", "Chưa rõ");
 }
 
 using nstu::server::count_room_statuses;
@@ -1674,32 +1070,35 @@ SnapshotTexture* snapshot_texture(
         return nullptr;
     }
     auto& cached = g_snapshot_textures[client.id];
-    if (cached.generation_gate.succeeded(client.snapshot_generation) &&
-        cached.view) {
-        return &cached;
+    if (client.snapshot_generation < cached.uploaded_generation) {
+        cached.uploaded_generation = 0;
+        cached.generation_gate.reset();
     }
-    if (!cached.generation_gate.begin(client.snapshot_generation)) {
-        return nullptr;
+    if (client.snapshot_generation > cached.uploaded_generation &&
+        !cached.generation_gate.failed(client.snapshot_generation)) {
+        g_snapshot_decoder.submit_if_newer({
+            client.id, client.snapshot_generation, client.snapshot_width,
+            client.snapshot_height, client.snapshot_jpeg});
     }
-    cached.width = 0;
-    cached.height = 0;
-    cached.view.Reset();
-    nstu::screen::BgraImage decoded;
-    const auto bytes = std::span<const std::byte>(
-        client.snapshot_jpeg->data(), client.snapshot_jpeg->size());
-    std::string decode_error;
-    if (!nstu::screen::decode_jpeg(
-            bytes, client.snapshot_width, client.snapshot_height, decoded,
-            &decode_error)) {
-        cached.generation_gate.mark_failed(client.snapshot_generation);
+    auto snapshot = g_snapshot_decoder.take_newer(client.id, cached.uploaded_generation);
+    if (!snapshot) {
+        return cached.view ? &cached : nullptr;
+    }
+    const auto decoded_gen = snapshot->generation;
+    if (!cached.generation_gate.begin(decoded_gen)) {
+        return cached.view ? &cached : nullptr;
+    }
+    if (!snapshot->ok) {
+        cached.generation_gate.mark_failed(decoded_gen);
         record_diagnostic(
             "warning", "Snapshot",
             "Client " + std::to_string(client.id) +
                 " snapshot decode failed: " +
-                (decode_error.empty() ? std::string("invalid JPEG")
-                                      : decode_error));
-        return nullptr;
+                (snapshot->error.empty() ? std::string("invalid JPEG")
+                                         : snapshot->error));
+        return decoded_gen == client.snapshot_generation ? nullptr : (cached.view ? &cached : nullptr);
     }
+    const auto& decoded = snapshot->image;
     D3D11_TEXTURE2D_DESC description{};
     description.Width = decoded.width;
     description.Height = decoded.height;
@@ -1720,13 +1119,14 @@ SnapshotTexture* snapshot_texture(
         ? g_device->CreateShaderResourceView(texture.Get(), nullptr, &view)
         : E_FAIL;
     if (FAILED(texture_result) || FAILED(view_result)) {
-        cached.generation_gate.mark_failed(client.snapshot_generation);
+        cached.generation_gate.mark_failed(decoded_gen);
         const HRESULT failure = FAILED(texture_result)
             ? texture_result : view_result;
         const HRESULT removal_reason = g_device->GetDeviceRemovedReason();
         if (is_device_loss_hresult(failure) ||
             is_device_loss_hresult(removal_reason)) {
             g_graphics_device_lost = true;
+            g_remote_window_host.reset_graphics_resources();
             invalidate_snapshot_textures();
         }
         record_diagnostic(
@@ -1737,12 +1137,13 @@ SnapshotTexture* snapshot_texture(
                                          : std::string("view")) +
                 " creation failed " + hresult_text(failure) +
                 "; device reason " + hresult_text(removal_reason));
-        return nullptr;
+        return decoded_gen == client.snapshot_generation ? nullptr : (cached.view ? &cached : nullptr);
     }
     cached.width = decoded.width;
     cached.height = decoded.height;
     cached.view = std::move(view);
-    cached.generation_gate.mark_succeeded(client.snapshot_generation);
+    cached.uploaded_generation = decoded_gen;
+    cached.generation_gate.mark_succeeded(decoded_gen);
     return &cached;
 }
 
@@ -1753,25 +1154,28 @@ struct ScreenSurfaceResult {
     ImVec2 image_max{};
 };
 
+bool screen_surface_accessibility(const nstu::server::ClientRecord& client,
+                                  const char* id, const DashboardState& state, bool pressed);
+
 ScreenSurfaceResult draw_screen_surface(
     const nstu::server::ClientRecord& client, float height, const char* id,
     const DashboardState& state) {
-    const ImVec2 size{ImGui::GetContentRegionAvail().x, height};
-    ImGui::InvisibleButton(id, size);
+    auto* scroller = ImGui::GetCurrentWindow();
+    while ((scroller->Flags & ImGuiWindowFlags_NoScrollbar) && scroller->ParentWindow)
+        scroller = scroller->ParentWindow;
+    const ImVec2 size{
+        std::max(1.0f, std::min(ImGui::GetContentRegionAvail().x, scroller->InnerRect.GetWidth() - scroller->WindowPadding.x * 2.0f)),
+        std::max(1.0f, std::min(height, scroller->InnerRect.GetHeight() - scroller->WindowPadding.y * 2.0f))};
+    const bool pressed = ImGui::InvisibleButton(id, size, ImGuiButtonFlags_EnableNav);
     ScreenSurfaceResult result;
-    result.clicked = ImGui::IsItemClicked();
+    result.clicked = screen_surface_accessibility(client, id, state, pressed);
     const ImVec2 minimum = ImGui::GetItemRectMin();
     const ImVec2 maximum = ImGui::GetItemRectMax();
     const bool offline = client.status == nstu::server::ClientStatus::offline;
-    const ImU32 background = offline
-        ? (g_dark_mode ? IM_COL32(43, 43, 40, 255)
-                       : IM_COL32(230, 228, 223, 255))
-        : (g_dark_mode ? IM_COL32(20, 20, 19, 255)
-                       : IM_COL32(35, 35, 33, 255));
-    const ImU32 foreground = offline
-        ? (g_dark_mode ? IM_COL32(172, 170, 164, 255)
-                       : IM_COL32(100, 98, 94, 255))
-        : IM_COL32(240, 239, 235, 255);
+    const ImU32 background = ImGui::GetColorU32(nstu::ui::interim_color(
+        offline ? nstu::ui::ColorRole::offline_bg : nstu::ui::ColorRole::media, g_dark_mode));
+    const ImU32 foreground = ImGui::GetColorU32(nstu::ui::interim_color(
+        nstu::ui::ColorRole::muted, g_dark_mode));
     auto* draw_list = ImGui::GetWindowDrawList();
     draw_list->AddRectFilled(minimum, maximum, background, 2.0f);
     auto* texture = snapshot_texture(client);
@@ -1793,15 +1197,22 @@ ScreenSurfaceResult draw_screen_surface(
         draw_list->AddImage(
             reinterpret_cast<ImTextureID>(texture->view.Get()),
             result.image_min, result.image_max);
-        result.has_frame = true;
+        result.has_frame =
+            texture->generation_gate.succeeded(client.snapshot_generation);
     } else {
         const char* text = offline
             ? tr(state, "Offline", "Ngoại tuyến")
             : tr(state, "Waiting for snapshot", "Đang chờ ảnh chụp");
-        const ImVec2 text_size = ImGui::CalcTextSize(text);
-        draw_list->AddText({minimum.x + (size.x - text_size.x) * 0.5f,
-                            minimum.y + (height - text_size.y) * 0.5f},
-                           foreground, text);
+        const ImVec2 text_size = ImGui::CalcTextSize(text, nullptr, false, size.x);
+        draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+            {minimum.x + (size.x - text_size.x) * 0.5f, minimum.y + (size.y - text_size.y) * 0.5f},
+            foreground, text, nullptr, size.x);
+    }
+    if (ImGui::IsItemFocused()) {
+        const float ring = scaled(nstu::ui::controls::focus_ring);
+        draw_list->AddRect({minimum.x + ring, minimum.y + ring}, {maximum.x - ring, maximum.y - ring},
+            ImGui::GetColorU32(nstu::ui::interim_color(nstu::ui::ColorRole::focus, g_dark_mode)),
+            scaled(nstu::ui::radius::control), 0, ring);
     }
     return result;
 }
@@ -2029,12 +1440,12 @@ void draw_room_client_table(
                                   ImGui::GetContentRegionAvail().x))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("##select", ImGuiTableColumnFlags_WidthFixed, scaled(32.0f));
-        ImGui::TableSetupColumn(tr(state, "Hostname", "Tên máy"), ImGuiTableColumnFlags_WidthStretch, 2.0f);
-        ImGui::TableSetupColumn(tr(state, "IP Address", "Địa chỉ IP"), ImGuiTableColumnFlags_WidthStretch, 1.5f);
-        ImGui::TableSetupColumn(tr(state, "Status", "Trạng thái"), ImGuiTableColumnFlags_WidthFixed, scaled(100.0f));
-        ImGui::TableSetupColumn(tr(state, "Latency / Loss", "Độ trễ / Mất gói"), ImGuiTableColumnFlags_WidthFixed, scaled(120.0f));
-        ImGui::TableSetupColumn(tr(state, "UWF Protection", "Bảo vệ UWF"), ImGuiTableColumnFlags_WidthFixed, scaled(130.0f));
-        ImGui::TableSetupColumn(tr(state, "Action", "Thao tác"), ImGuiTableColumnFlags_WidthFixed, scaled(110.0f));
+        ImGui::TableSetupColumn(tr(state, "Hostname###ui-hostname", "Tên máy###ui-hostname"), ImGuiTableColumnFlags_WidthStretch, 2.0f);
+        ImGui::TableSetupColumn(tr(state, "IP Address###ui-ip-address", "Địa chỉ IP###ui-ip-address"), ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn(tr(state, "Status###ui-status", "Trạng thái###ui-status"), ImGuiTableColumnFlags_WidthFixed, scaled(100.0f));
+        ImGui::TableSetupColumn(tr(state, "Latency / Loss###ui-latency-loss", "Độ trễ / Mất gói###ui-latency-loss"), ImGuiTableColumnFlags_WidthFixed, scaled(120.0f));
+        ImGui::TableSetupColumn(tr(state, "UWF Protection###ui-uwf-protection", "Bảo vệ UWF###ui-uwf-protection"), ImGuiTableColumnFlags_WidthFixed, scaled(130.0f));
+        ImGui::TableSetupColumn(tr(state, "Action###ui-action", "Thao tác###ui-action"), ImGuiTableColumnFlags_WidthFixed, scaled(110.0f));
         ImGui::TableNextRow(ImGuiTableRowFlags_Headers, scaled(nstu::ui::geometry::table_header));
         for (int column = 0; column < kColumns; ++column) {
             ImGui::TableSetColumnIndex(column);
@@ -2134,28 +1545,28 @@ void draw_room_client_table(
             float action_used = 0.0f;
             const float action_available = ImGui::GetContentRegionAvail().x;
             const auto action = [&](const char* label) {
-                const float width = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                const float width = ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f;
                 const float gap = ImGui::GetStyle().ItemSpacing.x;
                 if (action_used > 0.0f && action_used + gap + width <= action_available) {
                     ImGui::SameLine(); action_used += gap;
                 } else action_used = 0.0f;
                 action_used += width;
-                return ImGui::SmallButton(label);
+                return nstu::ui::wrapped_button(label);
             };
-            if (action(tr(state, "Focus", "Tiêu điểm"))) {
+            if (action(tr(state, "Focus###table-focus", "Tiêu điểm###table-focus"))) {
                 state.selected_client_id = client->id;
                 state.view = DashboardView::selected_client;
                 state.annotation_enabled = false;
             }
             if (client->status != nstu::server::ClientStatus::offline) {
                 const bool locked = (client->status == nstu::server::ClientStatus::locked);
-                const char* btn_label = locked ? tr(state, "Unlock", "Mở") : tr(state, "Lock", "Khóa");
+                const char* btn_label = locked ? tr(state, "Unlock###table-lock", "Mở###table-lock") : tr(state, "Lock###table-lock", "Khóa###table-lock");
                 if (action(btn_label)) {
                     (void)control_plane.set_locked(client->id, !locked, nullptr);
                 }
             }
             if (client->help_requested) {
-                if (action(tr(state, "Ack Help", "Giải quyết"))) {
+                if (action(tr(state, "Ack Help###table-help", "Giải quyết###table-help"))) {
                     std::string err;
                     (void)control_plane.resolve_help_request(client->id, &err);
                 }
@@ -2225,11 +1636,17 @@ void draw_focus_client_list(
 }
 
 void draw_telemetry_card(const char* label, const char* value, float width) {
+    width = std::max(1.0f, std::min(width, ImGui::GetContentRegionAvail().x));
+    const auto& style = ImGui::GetStyle();
+    const float inner = std::max(1.0f, width - style.WindowPadding.x * 2.0f);
+    const float height = ImGui::CalcTextSize(label, nullptr, false, inner).y +
+        ImGui::CalcTextSize(value, nullptr, false, inner).y + style.ItemSpacing.y + style.WindowPadding.y * 2.0f;
     ImGui::PushID(label);
-    if (ImGui::BeginChild("telemetry", {width, scaled(62.0f)}, true,
-                          ImGuiWindowFlags_NoScrollbar)) {
+    if (ImGui::BeginChild("telemetry", {width, height}, true)) {
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", label);
         ImGui::TextUnformatted(value);
+        ImGui::PopTextWrapPos();
     }
     ImGui::EndChild();
     ImGui::PopID();
@@ -2265,7 +1682,7 @@ void draw_uwf_confirmation_popup(
     const float width = std::min(scaled(nstu::ui::geometry::dialog_width),
         std::max(1.0f, ImGui::GetMainViewport()->WorkSize.x - scaled(nstu::ui::spacing::xxl)));
     ImGui::SetNextWindowSize({width, 0}, ImGuiCond_Always);
-    if (ImGui::BeginPopupModal("uwf-confirmation", nullptr,
+    if (ImGui::BeginPopupModal(tr(state, "Enable reboot-to-restore###uwf-confirmation", "Bật khôi phục sau khởi động###uwf-confirmation"), nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
         const auto target = decision();
         ImGui::TextWrapped("%s: %llu", tr(state, "Target", "Máy đích"),
@@ -2281,7 +1698,7 @@ void draw_uwf_confirmation_popup(
         const auto current = decision();
         ImGui::TextWrapped("%s", reason_text(current.rejection));
         ImGui::BeginDisabled(!current.allowed());
-        if (ImGui::Button(tr(state, "Enable reboot-to-restore", "Bật khôi phục sau reboot"))) {
+        if (nstu::ui::wrapped_button(tr(state, "Enable reboot-to-restore###ui-enable-reboot-to-restore", "Bật khôi phục sau reboot###ui-enable-reboot-to-restore"))) {
             const auto fresh = decision();
             if (!fresh.allowed()) {
                 state.control_status = reason_text(fresh.rejection);
@@ -2304,8 +1721,8 @@ void draw_uwf_confirmation_popup(
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button(tr(state, "Cancel", "Hủy"))) {
+        same_line_if_fits(tr(state, "Cancel###ui-cancel", "Hủy###ui-cancel"));
+        if (nstu::ui::wrapped_button(tr(state, "Cancel###ui-cancel", "Hủy###ui-cancel"))) {
             state.uwf_confirmation_open = false;
             state.uwf_checkpoint_acknowledged = false;
             ImGui::CloseCurrentPopup();
@@ -2347,7 +1764,7 @@ void draw_selected_client(
         return;
     }
 
-    if (ImGui::Button(tr(state, "Back to Classroom###focus-back", "Về lớp học###focus-back")))
+    if (nstu::ui::wrapped_button(tr(state, "Back to Classroom###focus-back", "Về lớp học###focus-back")))
         state.view = DashboardView::room_screens;
     if (g_heading_font != nullptr) {
         ImGui::PushFont(g_heading_font);
@@ -2381,7 +1798,7 @@ void draw_selected_client(
             if (!selected_client->help_message.empty()) {
                 ImGui::TextWrapped("%s", selected_client->help_message.c_str());
             }
-            if (ImGui::SmallButton(tr(state, "Acknowledge Help", "Giải quyết trợ giúp"))) {
+            if (nstu::ui::wrapped_button(tr(state, "Acknowledge Help###ui-acknowledge-help", "Giải quyết trợ giúp###ui-acknowledge-help"))) {
                 std::string error;
                 (void)control_plane.resolve_help_request(selected_client->id, &error);
             }
@@ -2450,13 +1867,13 @@ void draw_selected_client(
         selected_client->uwf.phase == nstu::control::UwfFleetPhase::unsupported;
     const bool permitted = is_action_permitted(state.current_role, OperatorAction::configure_uwf);
     ImGui::BeginDisabled(uwf_unsupported || !permitted);
-    if (ImGui::Button(tr(state, "Enable reboot-to-restore",
-                         "Bật khôi phục sau reboot"))) {
+    if (nstu::ui::wrapped_button(tr(state, "Enable reboot-to-restore###ui-enable-reboot-to-restore",
+                         "Bật khôi phục sau reboot###ui-enable-reboot-to-restore"))) {
         state.uwf_confirmation_client_id = selected_client->id;
         state.uwf_checkpoint_acknowledged = false;
         state.uwf_checkpoint_client_id = selected_client->id;
         state.uwf_confirmation_open = true;
-        ImGui::OpenPopup("uwf-confirmation");
+        ImGui::OpenPopup("###uwf-confirmation");
     }
     ImGui::EndDisabled();
     if (!permitted && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -2479,7 +1896,7 @@ void draw_selected_client(
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(
             nstu::ui::interim_color(proven ? nstu::ui::ColorRole::success : nstu::ui::ColorRole::warning, g_dark_mode),
-            "%s %s", proven ? "●" : "▲", nstu::server::to_string(selected_client->uwf.phase));
+            "%s %s", proven ? "●" : "▲", uwf_phase_label(selected_client->uwf.phase, state));
         if (!selected_client->uwf.detail.empty()) {
             ImGui::TextWrapped("%s", selected_client->uwf.detail.c_str());
         }
@@ -2531,7 +1948,7 @@ void draw_selected_client(
     const auto surface = draw_screen_surface(
         *selected_client, preview_height, "##focus-screen", state);
     // Remote input no longer rides on this embedded Focus surface: it lives in a
-    // separate top-level window (see open_remote_window). The Focus view is a
+    // separate top-level window (see RemoteControlWindow). The Focus view is a
     // read-only live preview plus teacher annotation.
     if (state.annotation_enabled && surface.has_frame) {
         const ImVec2 mouse = ImGui::GetIO().MousePos;
@@ -2740,9 +2157,9 @@ void draw_selected_client(
     ImGui::PushStyleColor(ImGuiCol_Text,
         nstu::ui::interim_color(nstu::ui::ColorRole::on_accent, g_dark_mode));
     ImGui::BeginDisabled(state.auto_monitor);
-    if (ImGui::Button(selected_client->snapshotting
-                          ? tr(state, "Stop snapshots", "Dừng chụp")
-                          : tr(state, "Start snapshots", "Bắt đầu chụp"))) {
+    if (nstu::ui::wrapped_button(selected_client->snapshotting
+                          ? tr(state, "Stop snapshots###snapshot-toggle", "Dừng chụp###snapshot-toggle")
+                          : tr(state, "Start snapshots###snapshot-toggle", "Bắt đầu chụp###snapshot-toggle"))) {
         const bool enabled = !selected_client->snapshotting;
         std::string error;
         if (control_plane.set_snapshots(
@@ -2773,8 +2190,8 @@ void draw_selected_client(
     ImGui::PopStyleColor(4);
     const bool remote_available = selected_client->status !=
         nstu::server::ClientStatus::offline;
-    const bool legacy_open_here = g_remote_window != nullptr &&
-        g_remote_target_client == selected_client->id;
+    const bool legacy_open_here = g_remote_window_host.window() != nullptr &&
+        g_remote_window_host.target_client_id() == selected_client->id;
 
     const auto session_snapshot = g_remote_session ? g_remote_session->snapshot()
                                                    : nstu::server::RemoteSessionSnapshot{};
@@ -2812,9 +2229,9 @@ void draw_selected_client(
         if (!session_snapshot.bounded_diagnostic.empty())
             ImGui::TextWrapped("%s", session_snapshot.bounded_diagnostic.c_str());
     }
-    if (g_remote_window != nullptr)
+    if (g_remote_window_host.window() != nullptr)
         ImGui::TextWrapped("%s · %llu", tr(state, "Legacy remote window open for target", "Cửa sổ từ xa cũ đang mở cho máy"),
-                           static_cast<unsigned long long>(g_remote_target_client));
+                           static_cast<unsigned long long>(g_remote_window_host.target_client_id()));
     const bool session_active_here = session_snapshot.client_id == selected_client->id &&
         (session_snapshot.state == nstu::server::RemoteSessionState::preflighting ||
          session_snapshot.state == nstu::server::RemoteSessionState::launching ||
@@ -2827,7 +2244,7 @@ void draw_selected_client(
          session_snapshot.state == nstu::server::RemoteSessionState::stopping);
 
     if (session_active_here) {
-        if (ImGui::Button(tr(state, "Stop remote", "Dừng điều khiển"))) {
+        if (nstu::ui::wrapped_button(tr(state, "Stop remote###ui-stop-remote", "Dừng điều khiển###ui-stop-remote"))) {
             if (g_remote_session) {
                 g_remote_session->stop(nstu::server::RemoteSessionStopReason::explicit_stop);
             }
@@ -2836,8 +2253,8 @@ void draw_selected_client(
             ImGui::OpenPopup("control-status");
         }
     } else if (legacy_open_here) {
-        if (ImGui::Button(tr(state, "Stop legacy remote", "Dừng điều khiển cũ"))) {
-            close_remote_window(control_plane);
+        if (nstu::ui::wrapped_button(tr(state, "Stop legacy remote###ui-stop-legacy-remote", "Dừng điều khiển cũ###ui-stop-legacy-remote"))) {
+            g_remote_window_host.close(control_plane);
             state.control_status = tr(state, "Remote control window closed.",
                                       "Đã đóng cửa sổ điều khiển từ xa.");
             ImGui::OpenPopup("control-status");
@@ -2845,12 +2262,16 @@ void draw_selected_client(
     } else {
         const bool button_disabled = !remote_available ||
                                      any_session_active ||
-                                     g_remote_window != nullptr;
+                                     g_remote_window_host.window() != nullptr;
         ImGui::BeginDisabled(button_disabled);
-        if (ImGui::Button(tr(state, "Start remote", "Bắt đầu điều khiển"))) {
+        if (nstu::ui::wrapped_button(tr(state, "Start remote###ui-start-remote", "Bắt đầu điều khiển###ui-start-remote"))) {
             if (g_use_legacy_remote) {
                 const bool ok =
-                    open_remote_window(control_plane, selected_client->id);
+                    g_remote_window_host.open(
+                        control_plane, selected_client->id, g_device.Get(), g_context.Get(),
+                        g_main_window != nullptr
+                            ? ImGui_ImplWin32_GetDpiScaleForHwnd(g_main_window) : g_ui_scale,
+                        record_diagnostic);
                 state.control_status = ok
                     ? tr(state, "Legacy remote control window opened.",
                          "Đã mở cửa sổ điều khiển từ xa cũ.")
@@ -2884,13 +2305,23 @@ void draw_selected_client(
                             }
                             return true;
                         };
-                        if (g_remote_session->start(target, auth, &start_err)) {
+                        if (!control_plane.start_remote_control(
+                                selected_client->id, &start_err)) {
+                            state.control_status = tr(
+                                state, "Could not start remote session: ",
+                                "Không thể khởi động điều khiển từ xa: ") + start_err;
+                            control_plane.record_remote_session_audit(
+                                selected_client->id, "remote_session_start", "failed", start_err);
+                        } else if (g_remote_session->start(target, auth, &start_err)) {
+                            g_remote_session_stop_dispatched = false;
                             state.control_status = tr(
                                 state, "Starting remote session...",
                                 "Đang khởi động phiên điều khiển từ xa...");
                             control_plane.record_remote_session_audit(
                                 selected_client->id, "remote_session_start", "succeeded");
                         } else {
+                            (void)control_plane.stop_remote_control(
+                                selected_client->id, nullptr);
                             state.control_status = tr(
                                 state, "Could not start remote session: ",
                                 "Không thể khởi động điều khiển từ xa: ") + start_err;
@@ -2925,26 +2356,6 @@ void draw_selected_client(
         if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right)
             ImGui::SameLine();
     };
-    if (ImGui::Button(state.annotation_enabled
-                          ? tr(state, "Finish drawing", "Kết thúc vẽ")
-                          : tr(state, "Draw on screen", "Vẽ lên màn hình"))) {
-        state.annotation_enabled = !state.annotation_enabled;
-        state.annotation_dragging = false;
-    }
-    next_action(tr(state, "Clear drawing", "Xóa nét vẽ"));
-    if (ImGui::Button(tr(state, "Clear drawing", "Xóa nét vẽ"))) {
-        std::string error;
-        const bool cleared =
-            control_plane.clear_overlay(selected_client->id, &error);
-        state.control_status = cleared
-            ? tr(state, "Student overlay cleared.",
-                 "Đã xóa lớp vẽ trên máy học sinh.")
-            : error;
-        if (!cleared) {
-            record_operation_failure("Overlay", "Clear command failed", error);
-        }
-        ImGui::OpenPopup("control-status");
-    }
     const bool is_locked =
         selected_client->status == nstu::server::ClientStatus::locked;
     next_action(is_locked ? tr(state, "Unlock client", "Mở khóa máy")
@@ -2955,9 +2366,9 @@ void draw_selected_client(
         nstu::ui::interim_color(nstu::ui::ColorRole::danger_bg, g_dark_mode));
     ImGui::PushStyleColor(ImGuiCol_Text,
         nstu::ui::interim_color(nstu::ui::ColorRole::danger, g_dark_mode));
-    if (ImGui::Button(is_locked
-                           ? tr(state, "Unlock client", "Mở khóa máy")
-                           : tr(state, "Lock client", "Khóa máy"))) {
+    if (nstu::ui::wrapped_button(is_locked
+                           ? tr(state, "Unlock client###lock-toggle", "Mở khóa máy###lock-toggle")
+                           : tr(state, "Lock client###lock-toggle", "Khóa máy###lock-toggle"))) {
         std::string error;
         const bool sent =
             control_plane.set_locked(selected_client->id, !is_locked, &error);
@@ -2976,7 +2387,7 @@ void draw_selected_client(
     }
     ImGui::PopStyleColor(3);
     next_action(tr(state, "Launch Web", "Mở trang web"));
-    if (ImGui::Button(tr(state, "Launch Web", "Mở trang web"))) {
+    if (nstu::ui::wrapped_button(tr(state, "Launch Web###ui-launch-web", "Mở trang web###ui-launch-web"))) {
         state.checked_client_ids = {selected_client->id};
         state.pending_bulk_action = BulkActionKind::launch_url;
         state.bulk_confirmation_open = true;
@@ -2986,7 +2397,7 @@ void draw_selected_client(
     if (exam_on_selected) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(tr(state, "Reboot", "Khởi động lại"))) {
+    if (nstu::ui::wrapped_button(tr(state, "Reboot###ui-reboot", "Khởi động lại###ui-reboot"))) {
         state.checked_client_ids = {selected_client->id};
         state.pending_bulk_action = BulkActionKind::reboot;
         state.bulk_confirmation_open = true;
@@ -2996,7 +2407,7 @@ void draw_selected_client(
                                           "Không thể thao tác nguồn khi đang có bài thi."));
     }
     next_action(tr(state, "Shutdown", "Tắt máy"));
-    if (ImGui::Button(tr(state, "Shutdown", "Tắt máy"))) {
+    if (nstu::ui::wrapped_button(tr(state, "Shutdown###ui-shutdown", "Tắt máy###ui-shutdown"))) {
         state.checked_client_ids = {selected_client->id};
         state.pending_bulk_action = BulkActionKind::shutdown;
         state.bulk_confirmation_open = true;
@@ -3017,7 +2428,7 @@ void draw_selected_client(
     if (disable_wake) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(tr(state, "Wake", "Bật máy"))) {
+    if (nstu::ui::wrapped_button(tr(state, "Wake###ui-wake", "Bật máy###ui-wake"))) {
         std::string wake_err;
         const bool sent = control_plane.wake_client(
             selected_client->id, state.current_role, &wake_err);
@@ -3050,7 +2461,7 @@ void draw_selected_client(
     if (disable_send_file) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(tr(state, "Send File", "Phát tệp"))) {
+    if (nstu::ui::wrapped_button(tr(state, "Send File###ui-send-file", "Phát tệp###ui-send-file"))) {
         state.checked_client_ids = {selected_client->id};
         state.pending_bulk_action = BulkActionKind::distribute_file;
         state.bulk_confirmation_open = true;
@@ -3064,67 +2475,6 @@ void draw_selected_client(
     }
     if (disable_send_file) {
         ImGui::EndDisabled();
-    }
-    if (state.annotation_enabled) {
-        ImGui::TextUnformatted(tr(state, "Overlay tools", "Công cụ lớp phủ"));
-        ImGui::SameLine();
-        const char* tool_items =
-            state.language == Language::vietnamese
-                ? "Bút\0Thước\0Mũi tên\0Hình chữ nhật\0Elip\0Tẩy\0"
-                : "Pen\0Ruler\0Arrow\0Rectangle\0Ellipse\0Eraser\0";
-        int tool_index = static_cast<int>(state.annotation_tool);
-        ImGui::SetNextItemWidth(scaled(150.0f));
-        if (ImGui::Combo(tr(state, "Tool", "Công cụ"), &tool_index,
-                         tool_items)) {
-            state.annotation_tool = static_cast<AnnotationTool>(
-                std::clamp(tool_index, 0,
-                           static_cast<int>(AnnotationTool::eraser)));
-            state.annotation_dragging = false;
-        }
-        ImGui::SameLine();
-        float custom_color[4]{
-            ((state.annotation_rgba >> 24u) & 0xffu) / 255.0f,
-            ((state.annotation_rgba >> 16u) & 0xffu) / 255.0f,
-            ((state.annotation_rgba >> 8u) & 0xffu) / 255.0f,
-            (state.annotation_rgba & 0xffu) / 255.0f};
-        if (ImGui::ColorEdit4(tr(state, "Color", "Màu"), custom_color,
-                              ImGuiColorEditFlags_NoInputs |
-                                  ImGuiColorEditFlags_AlphaBar)) {
-            const auto channel = [](float value) {
-                return static_cast<std::uint32_t>(
-                    std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
-            };
-            state.annotation_rgba = (channel(custom_color[0]) << 24u) |
-                                    (channel(custom_color[1]) << 16u) |
-                                    (channel(custom_color[2]) << 8u) |
-                                    channel(custom_color[3]);
-        }
-        ImGui::SameLine();
-        ImGui::TextUnformatted(tr(state, "Quick colors", "Màu nhanh"));
-        ImGui::SameLine();
-        constexpr std::array<std::uint32_t, 4> colors{
-            0xe5484dffu, 0xf2c94cffu, 0x2f80edffu, 0x27ae60ffu};
-        for (std::size_t index = 0; index < colors.size(); ++index) {
-            const auto color = colors[index];
-            const ImVec4 display{
-                ((color >> 24u) & 0xffu) / 255.0f,
-                ((color >> 16u) & 0xffu) / 255.0f,
-                ((color >> 8u) & 0xffu) / 255.0f, 1.0f};
-            ImGui::PushID(static_cast<int>(index));
-            if (ImGui::ColorButton("##pen-color", display,
-                                   ImGuiColorEditFlags_NoTooltip,
-                                   {scaled(24.0f), scaled(24.0f)})) {
-                state.annotation_rgba = color;
-            }
-            ImGui::PopID();
-            if (index + 1 != colors.size()) {
-                ImGui::SameLine();
-            }
-        }
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(scaled(140.0f));
-        ImGui::SliderInt(tr(state, "Thickness", "Độ dày"),
-                         &state.annotation_thickness, 2, 12);
     }
     bool chat_status_requested = false;
     const char* send_label = tr(state, "Send", "Gửi");
@@ -3143,6 +2493,8 @@ void draw_selected_client(
         chat_log_height + ImGui::GetFrameHeight() * (send_inline ? 1.0f : 2.0f) +
         chat_style.ItemSpacing.y * (send_inline ? 2.0f : 3.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {chat_padding_x, chat_style.WindowPadding.y});
+    if (state.focus_chat_input)
+        ImGui::SetScrollFromPosY(ImGui::GetCursorPosY() + chat_height, 1.0f);
     const bool chat_visible = ImGui::BeginChild("chat-panel", {0, chat_height},
         ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -3172,12 +2524,17 @@ void draw_selected_client(
         ImGui::SetNextItemWidth(send_inline
             ? std::max(1.0f, ImGui::GetContentRegionAvail().x - send_width - chat_style.ItemSpacing.x)
             : ImGui::GetContentRegionAvail().x);
+        if (state.focus_chat_input) {
+            ImGui::SetScrollHereY(1.0f);
+            ImGui::SetKeyboardFocusHere();
+            state.focus_chat_input = false;
+        }
         const bool submit = ImGui::InputText(
             "##chat-input", state.chat_input.data(), state.chat_input.size(),
             ImGuiInputTextFlags_EnterReturnsTrue);
         if (send_inline) ImGui::SameLine();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {send_padding_x, chat_style.FramePadding.y});
-        if ((submit || ImGui::Button(send_label, {send_width, 0.0f})) &&
+        if ((submit || nstu::ui::wrapped_button((std::string(send_label) + "###chat-send").c_str(), {send_width, 0.0f})) &&
             state.chat_input[0] != '\0') {
             std::string error;
             if (control_plane.send_chat(selected_client->id,
@@ -3212,8 +2569,8 @@ bool draw_segment_option(const char* label, bool selected, float width) {
             nstu::ui::interim_color(nstu::ui::ColorRole::selected_text, g_dark_mode));
     }
     width = std::min(ImGui::GetContentRegionAvail().x,
-        std::max(width, ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f));
-    const bool pressed = ImGui::Button(label, {width, 0.0f});
+        std::max(width, ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f));
+    const bool pressed = nstu::ui::wrapped_button(label, {width, 0.0f});
     if (selected) {
         ImGui::PopStyleColor(2);
     }
@@ -3240,12 +2597,11 @@ accessibility::Node& capture_settings_node(accessibility::Key key, accessibility
         node.name.pop_back();
     }
     node.kind = kind;
-    node.bounds = settings_screen_rectangle(rectangle);
     ImRect visible = rectangle;
     visible.ClipWith(window->ClipRect);
     visible.ClipWith(ImRect({0, 0}, ImGui::GetIO().DisplaySize));
-    node.offscreen = window->Hidden || window->SkipItems || visible.IsInverted() || visible.GetWidth() <= 0 || visible.GetHeight() <= 0;
-    node.hit_bounds = node.offscreen ? UiaRect{} : settings_screen_rectangle(visible);
+    accessibility::detail::set_clipped_bounds(node, settings_screen_rectangle(rectangle), settings_screen_rectangle(visible),
+        window->Hidden || window->SkipItems || visible.IsInverted());
     if (!allow_own_popup && !ImGui::IsWindowContentHoverable(window, ImGuiHoveredFlags_None)) node.hit_bounds = UiaRect{};
     node.layer = static_cast<int>(ImGui::GetCurrentContext()->BeginPopupStack.Size);
     // Containers have no submitted item; the preceding widget may have been disabled independently.
@@ -3309,6 +2665,9 @@ void settings_item_focus(const accessibility::Node& node, ImGuiWindow* window = 
     if (context.DragDropActive || context.MovingWindow || item.ID == 0) {
         g_settings_completed.back().second = static_cast<HRESULT>(UIA_E_INVALIDOPERATION);
         return;
+    }
+    if (g_main_window != nullptr && GetForegroundWindow() != g_main_window) {
+        (void)SetForegroundWindow(g_main_window);
     }
     (void)SetFocus(g_main_window);
     const auto previous_item = context.LastItemData;
@@ -3379,6 +2738,9 @@ void contest_semantic_focus(const accessibility::Node& node) {
     if (const auto command = contest_semantic_request(node, accessibility::Action::focus)) {
         if (node.scroll_owner && !settings_item_fully_visible(node)) scroll(*command);
         if (binding->id && !ImGui::GetCurrentContext()->DragDropActive && !ImGui::GetCurrentContext()->MovingWindow) {
+            if (g_main_window != nullptr && GetForegroundWindow() != g_main_window) {
+                (void)SetForegroundWindow(g_main_window);
+            }
             (void)SetFocus(g_main_window);
             if (ImGui::GetActiveID() && ImGui::GetActiveID() != binding->id) ImGui::ClearActiveID();
             ImGui::SetFocusID(binding->id, widget);
@@ -3389,6 +2751,30 @@ void contest_semantic_focus(const accessibility::Node& node) {
             ImGui::GetCurrentContext()->NavCursorVisible = true;
         }
     }
+}
+
+bool screen_surface_accessibility(const nstu::server::ClientRecord& client,
+                                  const char* id, const DashboardState& state, bool pressed) {
+    auto* window = ImGui::GetCurrentWindow();
+    auto* scroller = window;
+    while ((scroller->Flags & ImGuiWindowFlags_NoScrollbar) && scroller->ParentWindow)
+        scroller = scroller->ParentWindow;
+    const auto owner = contest_semantic_key("screen-scroll/" + std::to_string(scroller->ID));
+    if (std::none_of(g_settings_nodes.begin(), g_settings_nodes.end(),
+            [owner](const auto& value) { return value.key == owner; })) {
+        auto& pane = capture_settings_node(owner, 0, tr(state, "Screens", "Màn hình"),
+            accessibility::Kind::pane, scroller, scroller->InnerRect);
+        pane.scrollable = true;
+    }
+    const auto key = contest_semantic_key("screen/" + std::to_string(client.id) + "/" + id);
+    const std::string name = std::string(tr(state, "Screen: ", "Màn hình: ")) + client.hostname;
+    auto& node = capture_settings_item(key, owner, name.c_str(), accessibility::Kind::button);
+    node.covered = !ImGui::IsWindowContentHoverable(window, ImGuiHoveredFlags_None);
+    contest_semantic_focus(node);
+    const bool invoked = contest_semantic_request(node, accessibility::Action::invoke).has_value();
+    if (invoked) ImGui::SetFocusID(ImGui::GetItemID(), window);
+    if (pressed && !invoked) g_contest_pointer_invoked.push_back(node.key);
+    return pressed || invoked;
 }
 
 void contest_semantic_edit(accessibility::Node& node, char* buffer, std::size_t capacity, accessibility::TextInput input, bool edited) {
@@ -3543,7 +2929,7 @@ void draw_preferences(DashboardState& state, float pos_x, float settings_width,
     if (requested) state.utility_popup_request = UtilityPopup::none;
     bool pressed = false;
     if (show_trigger) {
-        pressed = ImGui::Button(tr(state, "Settings###settings-trigger", "Cài đặt###settings-trigger"), {settings_width, 0.0f});
+        pressed = nstu::ui::wrapped_button(tr(state, "Settings###settings-trigger", "Cài đặt###settings-trigger"), {settings_width, 0.0f});
         const auto& launcher = capture_settings_item(settings_launcher, 0, tr(state, "Settings", "Cài đặt"), accessibility::Kind::button);
         settings_item_focus(launcher);
         const bool invoked = settings_command(launcher, accessibility::Action::invoke);
@@ -3611,7 +2997,8 @@ void draw_preferences(DashboardState& state, float pos_x, float settings_width,
     role_list.scrollable = true;
     if (role_open) {
         for (const auto role : {OperatorRole::teacher, OperatorRole::technician, OperatorRole::developer}) {
-            bool selected = ImGui::Selectable(role_label(role, is_vi), role == state.current_role);
+            const std::string caption = std::string(role_label(role, is_vi)) + "###role-" + std::to_string(static_cast<int>(role));
+            bool selected = ImGui::Selectable(caption.c_str(), role == state.current_role);
             if (role == state.current_role) ImGui::SetItemDefaultFocus();
             auto& option = capture_settings_item(contest_semantic_key("contest/operator-role/" + std::to_string(static_cast<int>(role))), role_list_key,
                 role_label(role, is_vi), accessibility::Kind::list_item);
@@ -3666,7 +3053,8 @@ void draw_preferences(DashboardState& state, float pos_x, float settings_width,
     list.scrollable = true;
     if (reading_open) {
         for (int preset = 0; preset < static_cast<int>(reading_labels.size()); ++preset) {
-            const bool selected = ImGui::Selectable(reading_labels[static_cast<std::size_t>(preset)], preset == g_reading_preset);
+            const std::string caption = std::string(reading_labels[static_cast<std::size_t>(preset)]) + "###reading-" + std::to_string(preset);
+            const bool selected = ImGui::Selectable(caption.c_str(), preset == g_reading_preset);
             if (preset == g_reading_preset) ImGui::SetItemDefaultFocus();
             const auto& option = capture_settings_item(settings_reading_first + static_cast<accessibility::Key>(preset),
                 settings_reading_list, reading_labels[static_cast<std::size_t>(preset)], accessibility::Kind::list_item);
@@ -3696,7 +3084,9 @@ void draw_preferences(DashboardState& state, float pos_x, float settings_width,
     capture_settings_item(settings_sample, settings_pane, tr(state,
         "Reading sample: prepare the room, then compare each student's code.",
         "Chữ mẫu: chuẩn bị phòng, rồi so sánh mã của từng thí sinh."), accessibility::Kind::text);
-    if (!g_system_fonts_available) ImGui::TextWrapped("System fonts unavailable; Vietnamese glyph coverage cannot be assured.");
+    if (!g_system_fonts_available) ImGui::TextWrapped("%s", tr(state,
+        "System fonts unavailable; Vietnamese glyph coverage cannot be assured.",
+        "Không có phông hệ thống; chưa thể bảo đảm hiển thị đủ dấu tiếng Việt."));
     ImGui::Spacing();
     ImGui::TextDisabled("%s", tr(state, "Language", "Ngôn ngữ"));
     capture_settings_item(settings_language, settings_pane, tr(state, "Language", "Ngôn ngữ"), accessibility::Kind::group);
@@ -3712,12 +3102,12 @@ void draw_preferences(DashboardState& state, float pos_x, float settings_width,
     ImGui::Spacing();
     ImGui::TextDisabled("%s", tr(state, "Appearance", "Giao diện"));
     capture_settings_item(settings_appearance, settings_pane, tr(state, "Appearance", "Giao diện"), accessibility::Kind::group);
-    const bool light_pressed = draw_segment_option(tr(state, "Light", "Sáng"), !state.dark_mode, scaled(68.0f));
+    const bool light_pressed = draw_segment_option(tr(state, "Light###ui-light", "Sáng###ui-light"), !state.dark_mode, scaled(68.0f));
     const auto& light = capture_settings_item(settings_light, settings_appearance, tr(state, "Light", "Sáng"), accessibility::Kind::radio);
     settings_item_focus(light);
     if (settings_command(light, accessibility::Action::select) || light_pressed) apply_settings_appearance(state, false);
     ImGui::SameLine();
-    const bool dark_pressed = draw_segment_option(tr(state, "Dark", "Tối"), state.dark_mode, scaled(68.0f));
+    const bool dark_pressed = draw_segment_option(tr(state, "Dark###ui-dark", "Tối###ui-dark"), state.dark_mode, scaled(68.0f));
     const auto& dark = capture_settings_item(settings_dark, settings_appearance, tr(state, "Dark", "Tối"), accessibility::Kind::radio);
     settings_item_focus(dark);
     if (settings_command(dark, accessibility::Action::select) || dark_pressed) apply_settings_appearance(state, true);
@@ -3781,7 +3171,7 @@ void draw_preferences(DashboardState& state, float pos_x, float settings_width,
                         nstu::telemetry::kMaximumEvents));
         const bool can_export = is_action_permitted(state.current_role, OperatorAction::export_telemetry_report);
         ImGui::BeginDisabled(!can_export);
-        if (ImGui::Button(tr(state, "Review report", "Xem báo cáo"),
+        if (nstu::ui::wrapped_button(tr(state, "Review report###ui-review-report", "Xem báo cáo###ui-review-report"),
                           {scaled(116.0f), 0.0f})) {
             state.telemetry_report_requested = true;
             ImGui::CloseCurrentPopup();
@@ -3792,8 +3182,8 @@ void draw_preferences(DashboardState& state, float pos_x, float settings_width,
                 "Telemetry report review requires Developer role.",
                 "Xem báo cáo đo từ xa yêu cầu vai trò Nhà phát triển."));
         }
-        ImGui::SameLine();
-        if (ImGui::Button(tr(state, "Clear data", "Xóa dữ liệu"),
+        same_line_if_fits(tr(state, "Clear data###ui-clear-data", "Xóa dữ liệu###ui-clear-data"));
+        if (nstu::ui::wrapped_button(tr(state, "Clear data###ui-clear-data", "Xóa dữ liệu###ui-clear-data"),
                           {scaled(104.0f), 0.0f})) {
             g_telemetry_events.clear();
             g_telemetry_error_prompt_requested.store(false);
@@ -3821,7 +3211,7 @@ void draw_role_switcher(DashboardState& state, float pos_x, float width,
     }
     const bool requested = state.utility_popup_request == UtilityPopup::role;
     if (requested) state.utility_popup_request = UtilityPopup::none;
-    if (requested || (show_trigger && ImGui::Button(role_btn_text, {width, 0.0f}))) {
+    if (requested || (show_trigger && nstu::ui::wrapped_button(role_btn_text, {width, 0.0f}))) {
         ImGui::OpenPopup("role-selector-popup");
     }
     if (ImGui::BeginPopup("role-selector-popup")) {
@@ -3829,7 +3219,8 @@ void draw_role_switcher(DashboardState& state, float pos_x, float width,
         ImGui::Separator();
         auto select_role = [&](OperatorRole target_role) {
             const bool is_selected = (state.current_role == target_role);
-            if (ImGui::Selectable(role_label(target_role, is_vietnamese), is_selected)) {
+            const std::string caption = std::string(role_label(target_role, is_vietnamese)) + "###role-" + std::to_string(static_cast<int>(target_role));
+            if (ImGui::Selectable(caption.c_str(), is_selected)) {
                 state.current_role = target_role;
                 if (!is_action_permitted(state.current_role, OperatorAction::view_fleet_health) &&
                     state.view == DashboardView::fleet_health) {
@@ -3918,45 +3309,48 @@ void draw_diagnostics_popup(DashboardState& state, float pos_x, float button_wid
     if (show_trigger && inline_button) ImGui::SameLine(pos_x);
     const bool requested = state.utility_popup_request == UtilityPopup::diagnostics;
     if (requested) state.utility_popup_request = UtilityPopup::none;
-    if (requested || (show_trigger && ImGui::Button(tr(state, "Diagnostics###diagnostics-trigger", "Chẩn đoán###diagnostics-trigger"),
+    if (requested || (show_trigger && nstu::ui::wrapped_button(tr(state, "Diagnostics###diagnostics-trigger", "Chẩn đoán###diagnostics-trigger"),
                       {button_width, 0.0f}))) {
-        refresh_graphics_report();
-        ImGui::OpenPopup("diagnostics-popup");
+        refresh_graphics_report(g_graphics_report, g_device, record_diagnostic);
+        ImGui::OpenPopup("###diagnostics-popup");
     }
-    if (!ImGui::BeginPopupModal("diagnostics-popup", nullptr,
+    const auto maximum = nstu::ui::layout::modal_maximum(ImGui::GetMainViewport()->WorkSize);
+    ImGui::SetNextWindowSizeConstraints({0, 0}, maximum);
+    ImGui::SetNextWindowSize({std::min(scaled(680.0f), maximum.x), 0}, ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(tr(state, "Diagnostics###diagnostics-popup", "Chẩn đoán###diagnostics-popup"), nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
     }
-    ImGui::TextUnformatted(tr(state, "Graphics diagnostics",
+    ImGui::TextWrapped("%s", tr(state, "Graphics diagnostics",
                               "Chẩn đoán đồ họa"));
     ImGui::Separator();
-    ImGui::Text("Device: %s", g_graphics_report.device_mode.empty()
-        ? "Not initialized" : g_graphics_report.device_mode.c_str());
-    ImGui::Text("Adapter: %s (%s)",
+    ImGui::TextWrapped(tr(state, "Device: %s", "Thiết bị: %s"), g_graphics_report.device_mode.empty()
+        ? tr(state, "Not initialized", "Chưa khởi tạo") : g_graphics_report.device_mode.c_str());
+    ImGui::TextWrapped(tr(state, "Adapter: %s (%s)", "Bộ điều hợp: %s (%s)"),
                 g_graphics_report.selected_adapter.empty()
-                    ? "Unknown" : g_graphics_report.selected_adapter.c_str(),
+                    ? tr(state, "Unknown", "Chưa rõ") : g_graphics_report.selected_adapter.c_str(),
                 g_graphics_report.selected_vendor.empty()
-                    ? "Unknown" : g_graphics_report.selected_vendor.c_str());
-    ImGui::Text("Feature level: %s",
+                    ? tr(state, "Unknown", "Chưa rõ") : g_graphics_report.selected_vendor.c_str());
+    ImGui::TextWrapped(tr(state, "Feature level: %s", "Cấp tính năng: %s"),
                 g_graphics_report.feature_level.empty()
-                    ? "Unknown" : g_graphics_report.feature_level.c_str());
-    ImGui::Text("Desktop Duplication: %s",
+                    ? tr(state, "Unknown", "Chưa rõ") : g_graphics_report.feature_level.c_str());
+    ImGui::TextWrapped(tr(state, "Desktop Duplication: %s", "Nhân bản màn hình: %s"),
                 g_graphics_report.desktop_duplication.empty()
-                    ? "Unknown" : g_graphics_report.desktop_duplication.c_str());
-    ImGui::Text("Hardware H.264 encoders: %s",
+                    ? tr(state, "Unknown", "Chưa rõ") : g_graphics_report.desktop_duplication.c_str());
+    ImGui::TextWrapped(tr(state, "Hardware H.264 encoders: %s", "Bộ mã hóa H.264 phần cứng: %s"),
                 g_graphics_report.h264_encoders.empty()
-                    ? "Unknown" : g_graphics_report.h264_encoders.c_str());
+                    ? tr(state, "Unknown", "Chưa rõ") : g_graphics_report.h264_encoders.c_str());
     ImGui::Spacing();
     ImGui::TextUnformatted(tr(state, "Adapters", "Bộ điều hợp"));
-    if (ImGui::BeginChild("diagnostic-adapters", {scaled(620.0f), scaled(80.0f)}, true)) {
+    if (ImGui::BeginChild("diagnostic-adapters", {ImGui::GetContentRegionAvail().x, std::min(scaled(80.0f), maximum.y * 0.20f)}, true)) {
         for (const auto& adapter : g_graphics_report.adapters) {
-            ImGui::BulletText("%s", adapter.c_str());
+            ImGui::TextWrapped("%s", adapter.c_str());
         }
     }
     ImGui::EndChild();
     ImGui::Spacing();
     ImGui::TextUnformatted(tr(state, "Recent events", "Sự kiện gần đây"));
-    if (ImGui::BeginChild("diagnostic-events", {scaled(620.0f), scaled(180.0f)}, true)) {
+    if (ImGui::BeginChild("diagnostic-events", {ImGui::GetContentRegionAvail().x, std::min(scaled(180.0f), maximum.y * 0.30f)}, true)) {
         for (const auto& event : g_diagnostics) {
             ImGui::TextWrapped("[%s] [%s] %s: %s", event.timestamp.c_str(),
                                event.severity.c_str(), event.source.c_str(),
@@ -3964,20 +3358,19 @@ void draw_diagnostics_popup(DashboardState& state, float pos_x, float button_wid
         }
     }
     ImGui::EndChild();
-    if (ImGui::Button(tr(state, "Refresh", "Làm mới"), {scaled(90.0f), 0.0f})) {
-        refresh_graphics_report();
+    if (nstu::ui::wrapped_button(tr(state, "Refresh###diagnostics-refresh", "Làm mới###diagnostics-refresh"))) {
+        refresh_graphics_report(g_graphics_report, g_device, record_diagnostic);
     }
     if (g_telemetry_policy.collect_in_background &&
         is_action_permitted(state.current_role, OperatorAction::export_telemetry_report)) {
-        ImGui::SameLine();
-        if (ImGui::Button(tr(state, "Review report", "Xem báo cáo"),
-                          {scaled(118.0f), 0.0f})) {
+        same_line_if_fits(tr(state, "Review report", "Xem báo cáo"));
+        if (nstu::ui::wrapped_button(tr(state, "Review report###diagnostics-report", "Xem báo cáo###diagnostics-report"))) {
             state.telemetry_report_requested = true;
             ImGui::CloseCurrentPopup();
         }
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr(state, "Close", "Đóng"), {scaled(90.0f), 0.0f})) {
+    same_line_if_fits(tr(state, "Close", "Đóng"));
+    if (nstu::ui::wrapped_button(tr(state, "Close###diagnostics-close", "Đóng###diagnostics-close"))) {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -3990,11 +3383,13 @@ void draw_telemetry_report_popup(DashboardState& state,
     }
     if (state.telemetry_report_requested) {
         state.telemetry_report_requested = false;
-        refresh_graphics_report();
+        refresh_graphics_report(g_graphics_report, g_device, record_diagnostic);
         g_telemetry_error_prompt_requested.store(false);
         state.telemetry_report_preview = nstu::telemetry::build_public_markdown(
-            make_telemetry_report(state, client_count));
-        ImGui::OpenPopup("sanitized-diagnostic-report");
+            make_telemetry_report(g_graphics_report, g_telemetry_events,
+                state.snapshot_interval_seconds, client_count,
+                NSTU_PROJECT_VERSION, NSTU_BUILD_CHANNEL));
+        ImGui::OpenPopup("###sanitized-diagnostic-report");
     }
 
     const ImVec2 viewport_size = ImGui::GetMainViewport()->WorkSize;
@@ -4002,7 +3397,7 @@ void draw_telemetry_report_popup(DashboardState& state,
         {std::min(scaled(760.0f), viewport_size.x - scaled(32.0f)),
          std::min(scaled(600.0f), viewport_size.y - scaled(32.0f))},
         ImGuiCond_Appearing);
-    if (!ImGui::BeginPopupModal("sanitized-diagnostic-report", nullptr,
+    if (!ImGui::BeginPopupModal(tr(state, "Review diagnostic report###sanitized-diagnostic-report", "Xem lại báo cáo chẩn đoán###sanitized-diagnostic-report"), nullptr,
                                 ImGuiWindowFlags_NoResize)) {
         return;
     }
@@ -4020,15 +3415,15 @@ void draw_telemetry_report_popup(DashboardState& state,
     }
     ImGui::EndChild();
 
-    if (ImGui::Button(tr(state, "Copy report", "Sao chép báo cáo"),
+    if (nstu::ui::wrapped_button(tr(state, "Copy report###ui-copy-report", "Sao chép báo cáo###ui-copy-report"),
                       {scaled(126.0f), 0.0f})) {
         ImGui::SetClipboardText(state.telemetry_report_preview.c_str());
         state.control_status = tr(state, "Sanitized report copied.",
                                   "Đã sao chép báo cáo đã lọc.");
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr(state, "Copy and open GitHub",
-                               "Sao chép và mở GitHub"),
+    same_line_if_fits(tr(state, "Copy and open GitHub###ui-copy-and-open-github", "Sao chép và mở GitHub###ui-copy-and-open-github"));
+    if (nstu::ui::wrapped_button(tr(state, "Copy and open GitHub###ui-copy-and-open-github",
+                               "Sao chép và mở GitHub###ui-copy-and-open-github"),
                       {scaled(178.0f), 0.0f})) {
         ImGui::SetClipboardText(state.telemetry_report_preview.c_str());
         const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(
@@ -4040,19 +3435,21 @@ void draw_telemetry_report_popup(DashboardState& state,
             : tr(state, "Report copied, but GitHub could not be opened.",
                  "Đã sao chép báo cáo nhưng không thể mở GitHub.");
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr(state, "Clear", "Xóa"), {scaled(82.0f), 0.0f})) {
+    same_line_if_fits(tr(state, "Clear###ui-clear", "Xóa###ui-clear"));
+    if (nstu::ui::wrapped_button(tr(state, "Clear###ui-clear", "Xóa###ui-clear"), {scaled(82.0f), 0.0f})) {
         g_telemetry_events.clear();
         g_telemetry_error_prompt_requested.store(false);
         g_telemetry_error_prompt_armed.store(
             g_telemetry_policy.prompt_on_error);
         state.telemetry_report_preview = nstu::telemetry::build_public_markdown(
-            make_telemetry_report(state, client_count));
+            make_telemetry_report(g_graphics_report, g_telemetry_events,
+                state.snapshot_interval_seconds, client_count,
+                NSTU_PROJECT_VERSION, NSTU_BUILD_CHANNEL));
         state.control_status = tr(state, "Collected diagnostics cleared.",
                                   "Đã xóa dữ liệu chẩn đoán.");
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr(state, "Close", "Đóng"), {scaled(82.0f), 0.0f})) {
+    same_line_if_fits(tr(state, "Close###ui-close", "Đóng###ui-close"));
+    if (nstu::ui::wrapped_button(tr(state, "Close###ui-close", "Đóng###ui-close"), {scaled(82.0f), 0.0f})) {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -4106,7 +3503,7 @@ void draw_software_updates_modal(
     ImGui::Text(tr(state, "Computers: %zu | Reported version: %zu | Unknown: %zu",
                          "Máy tính: %zu | Có phiên bản: %zu | Chưa rõ: %zu"),
                 clients.size(), known_versions, clients.size() - known_versions);
-    if (ImGui::TreeNode(tr(state, "Reported version distribution", "Phân bố phiên bản được báo cáo"))) {
+    if (ImGui::TreeNode(tr(state, "Reported version distribution###ui-reported-version-distribution", "Phân bố phiên bản được báo cáo###ui-reported-version-distribution"))) {
         for (const auto& [version, count] : versions) {
             ImGui::BulletText("%s: %zu", version.c_str(), count);
         }
@@ -4128,17 +3525,17 @@ void draw_software_updates_modal(
         tr(state, "Security Hotfixes", "Bản vá bảo mật"),
         tr(state, "Pilot Canary", "Thử nghiệm Canary"),
     };
-    bool changed = ImGui::Combo(tr(state, "Release channel", "Kênh phát hành"),
+    bool changed = ImGui::Combo(tr(state, "Release channel###ui-release-channel", "Kênh phát hành###ui-release-channel"),
                                 &channel_index, channel_labels, 3);
     proposed.channel = static_cast<nstu::update::ReleaseChannel>(channel_index + 1);
-    changed |= ImGui::Checkbox(tr(state, "Maintenance window planned", "Đã lên lịch bảo trì"),
+    changed |= ImGui::Checkbox(tr(state, "Maintenance window planned###ui-maintenance-window-planned", "Đã lên lịch bảo trì###ui-maintenance-window-planned"),
                                &proposed.maintenance_window_planned);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr(state,
             "Planning acknowledgment only. Verify the actual UWF or Deep Freeze thaw/maintenance state on each computer before deployment.",
             "Chỉ xác nhận kế hoạch. Cần kiểm tra trạng thái bảo trì hoặc Thawed của UWF/Deep Freeze trên từng máy trước khi triển khai."));
     }
-    changed |= ImGui::SliderInt(tr(state, "Canary rollout", "Tỷ lệ thử nghiệm"),
+    changed |= ImGui::SliderInt(tr(state, "Canary rollout###ui-canary-rollout", "Tỷ lệ thử nghiệm###ui-canary-rollout"),
                                 &proposed.canary_rollout_percentage, 0, 100, "%d%%",
                                 ImGuiSliderFlags_AlwaysClamp);
     if (changed) {
@@ -4160,10 +3557,10 @@ void draw_software_updates_modal(
             ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
             ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
             {0.0f, table_height})) {
-            ImGui::TableSetupColumn(tr(state, "Computer", "Máy tính"));
-            ImGui::TableSetupColumn(tr(state, "Address", "Địa chỉ"));
-            ImGui::TableSetupColumn(tr(state, "Reported version", "Phiên bản báo cáo"));
-            ImGui::TableSetupColumn(tr(state, "Connection", "Kết nối"));
+            ImGui::TableSetupColumn(tr(state, "Computer###ui-computer", "Máy tính###ui-computer"));
+            ImGui::TableSetupColumn(tr(state, "Address###ui-address", "Địa chỉ###ui-address"));
+            ImGui::TableSetupColumn(tr(state, "Reported version###ui-reported-version", "Phiên bản báo cáo###ui-reported-version"));
+            ImGui::TableSetupColumn(tr(state, "Connection###ui-connection", "Kết nối###ui-connection"));
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
             for (const auto& client : clients) {
@@ -4185,7 +3582,7 @@ void draw_software_updates_modal(
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
     }
-    if (ImGui::Button(tr(state, "Close", "Đóng"))) {
+    if (nstu::ui::wrapped_button(tr(state, "Close###ui-close", "Đóng###ui-close"))) {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -4225,14 +3622,14 @@ void draw_support_bundle_modal(DashboardState& state) {
     if (state.support_bundle_modal_open) {
         state.support_bundle_modal_open = false;
         state.support_bundle_save_error.clear();
-        ImGui::OpenPopup("support-bundle-modal");
+        ImGui::OpenPopup("###support-bundle-modal");
     }
     const ImVec2 viewport_size = ImGui::GetMainViewport()->WorkSize;
     ImGui::SetNextWindowSize(
         {std::min(scaled(760.0f), viewport_size.x - scaled(32.0f)),
          std::min(scaled(620.0f), viewport_size.y - scaled(32.0f))},
         ImGuiCond_Appearing);
-    if (!ImGui::BeginPopupModal("support-bundle-modal", nullptr,
+    if (!ImGui::BeginPopupModal(tr(state, "Support bundle###support-bundle-modal", "Gói hỗ trợ###support-bundle-modal"), nullptr,
                                 ImGuiWindowFlags_NoResize)) {
         return;
     }
@@ -4248,7 +3645,7 @@ void draw_support_bundle_modal(DashboardState& state) {
         "Mật khẩu, khóa mã hóa, bí mật ghép nối, tên học sinh và bài thi được loại trừ tuyệt đối."));
     ImGui::Spacing();
 
-    ImGui::Checkbox(tr(state, "I consent to exporting this sanitized support bundle.",
+    nstu::ui::wrapped_checkbox("support-export-consent", tr(state, "I consent to exporting this sanitized support bundle.",
                               "Tôi đồng ý xuất gói hỗ trợ đã lọc này."),
                     &state.support_bundle_consented);
     ImGui::Spacing();
@@ -4272,7 +3669,7 @@ void draw_support_bundle_modal(DashboardState& state) {
         ImGui::BeginDisabled();
     }
     ImGui::BeginGroup();
-    if (ImGui::Button(tr(state, "Copy Bundle Markdown", "Sao chép Markdown"),
+    if (nstu::ui::wrapped_button(tr(state, "Copy Bundle Markdown###ui-copy-bundle-markdown", "Sao chép Markdown###ui-copy-bundle-markdown"),
                       {scaled(170.0f), 0.0f})) {
         ImGui::SetClipboardText(state.support_bundle_preview.c_str());
         state.support_bundle_save_error.clear();
@@ -4280,8 +3677,8 @@ void draw_support_bundle_modal(DashboardState& state) {
                                   "Đã sao chép gói hỗ trợ vào bộ nhớ tạm.");
         ImGui::CloseCurrentPopup();
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr(state, "Save to Documents", "Lưu vào Documents"),
+    same_line_if_fits(tr(state, "Save to Documents###ui-save-to-documents", "Lưu vào Documents###ui-save-to-documents"));
+    if (nstu::ui::wrapped_button(tr(state, "Save to Documents###ui-save-to-documents", "Lưu vào Documents###ui-save-to-documents"),
                       {scaled(160.0f), 0.0f})) {
         const auto documents = nstu::server::files::current_user_documents_path();
         SYSTEMTIME st{};
@@ -4315,8 +3712,8 @@ void draw_support_bundle_modal(DashboardState& state) {
             }
         }
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr(state, "Close", "Đóng"), {scaled(80.0f), 0.0f})) {
+    same_line_if_fits(tr(state, "Close###ui-close", "Đóng###ui-close"));
+    if (nstu::ui::wrapped_button(tr(state, "Close###ui-close", "Đóng###ui-close"), {scaled(80.0f), 0.0f})) {
         state.support_bundle_save_error.clear();
         ImGui::CloseCurrentPopup();
     }
@@ -4327,14 +3724,14 @@ void draw_support_bundle_modal(DashboardState& state) {
 void draw_room_profile_modal(DashboardState& state, nstu::server::ServerControlPlane& control_plane) {
     if (state.room_profile_modal_open) {
         state.room_profile_modal_open = false;
-        ImGui::OpenPopup("room-profile-modal");
+        ImGui::OpenPopup("###room-profile-modal");
     }
     const ImVec2 viewport_size = ImGui::GetMainViewport()->WorkSize;
     ImGui::SetNextWindowSize(
         {std::min(scaled(760.0f), viewport_size.x - scaled(32.0f)),
          std::min(scaled(580.0f), viewport_size.y - scaled(32.0f))},
         ImGuiCond_Appearing);
-    if (!ImGui::BeginPopupModal("room-profile-modal", nullptr,
+    if (!ImGui::BeginPopupModal(tr(state, "Room profile###room-profile-modal", "Hồ sơ phòng###room-profile-modal"), nullptr,
                                 ImGuiWindowFlags_NoResize)) {
         return;
     }
@@ -4382,7 +3779,7 @@ void draw_room_profile_modal(DashboardState& state, nstu::server::ServerControlP
             8.0f * ImGui::GetStyle().ItemSpacing.y + scaled(1.0f));
 
     if (ImGui::BeginTabBar("room-profile-tabs")) {
-        if (ImGui::BeginTabItem(tr(state, "Export Current Profile", "Xuất hồ sơ hiện tại"))) {
+        if (ImGui::BeginTabItem(tr(state, "Export Current Profile###ui-export-current-profile", "Xuất hồ sơ hiện tại###ui-export-current-profile"))) {
             ImGui::Spacing();
             ImGui::TextUnformatted(tr(state, "Generated JSON Profile:", "Hồ sơ JSON được tạo:"));
             const float profile_body_height = std::max(
@@ -4394,14 +3791,14 @@ void draw_room_profile_modal(DashboardState& state, nstu::server::ServerControlP
             ImGui::EndChild();
             ImGui::Spacing();
 
-            if (ImGui::Button(tr(state, "Copy Profile JSON", "Sao chép JSON"), {scaled(150.0f), 0.0f})) {
+            if (nstu::ui::wrapped_button(tr(state, "Copy Profile JSON###ui-copy-profile-json", "Sao chép JSON###ui-copy-profile-json"), {scaled(150.0f), 0.0f})) {
                 ImGui::SetClipboardText(state.room_profile_export_text.c_str());
                 state.room_profile_status_message = tr(state, "Profile JSON copied to clipboard.",
                                                       "Đã sao chép JSON hồ sơ vào bộ nhớ tạm.");
                 state.room_profile_status_is_error = false;
             }
-            ImGui::SameLine();
-            if (ImGui::Button(tr(state, "Save to Documents", "Lưu vào Documents"), {scaled(170.0f), 0.0f})) {
+            same_line_if_fits(tr(state, "Save to Documents###ui-save-to-documents", "Lưu vào Documents###ui-save-to-documents"));
+            if (nstu::ui::wrapped_button(tr(state, "Save to Documents###ui-save-to-documents", "Lưu vào Documents###ui-save-to-documents"), {scaled(170.0f), 0.0f})) {
                 const auto documents = nstu::server::files::current_user_documents_path();
                 char filename[128]{};
                 SYSTEMTIME st;
@@ -4423,7 +3820,7 @@ void draw_room_profile_modal(DashboardState& state, nstu::server::ServerControlP
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(tr(state, "Import & Apply Profile", "Nhập & Áp dụng hồ sơ"))) {
+        if (ImGui::BeginTabItem(tr(state, "Import & Apply Profile###ui-import-apply-profile", "Nhập & Áp dụng hồ sơ###ui-import-apply-profile"))) {
             ImGui::Spacing();
             ImGui::TextUnformatted(tr(state, "Paste Room Profile JSON:", "Dán JSON hồ sơ phòng học:"));
             const float profile_body_height = std::max(
@@ -4431,9 +3828,9 @@ void draw_room_profile_modal(DashboardState& state, nstu::server::ServerControlP
             ImGui::InputTextMultiline("##import-profile-json", state.room_profile_import_buffer.data(),
                                       state.room_profile_import_buffer.size(),
                                       {0.0f, profile_body_height},
-                                      ImGuiInputTextFlags_AllowTabInput);
+                                      ImGuiInputTextFlags_None);
             ImGui::Spacing();
-            if (ImGui::Button(tr(state, "Validate & Apply Profile", "Xác thực & Áp dụng"), {scaled(200.0f), 0.0f})) {
+            if (nstu::ui::wrapped_button(tr(state, "Validate & Apply Profile###ui-validate-apply-profile", "Xác thực & Áp dụng###ui-validate-apply-profile"), {scaled(200.0f), 0.0f})) {
                 const auto result = nstu::fleet::import_room_profile_json(state.room_profile_import_buffer.data());
                 if (result.error == nstu::fleet::RoomProfileError::forbidden_secret_detected) {
                     state.room_profile_status_message = tr(
@@ -4471,60 +3868,18 @@ void draw_room_profile_modal(DashboardState& state, nstu::server::ServerControlP
     if (!state.room_profile_status_message.empty()) {
         ImGui::Spacing();
         const ImVec4 status_col = state.room_profile_status_is_error
-            ? ImVec4{0.9f, 0.3f, 0.3f, 1.0f}
-            : ImVec4{0.3f, 0.85f, 0.4f, 1.0f};
+            ? nstu::ui::interim_color(nstu::ui::ColorRole::danger, g_dark_mode)
+            : nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode);
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(status_col, "%s", state.room_profile_status_message.c_str());
         ImGui::PopTextWrapPos();
     }
 
     ImGui::Separator();
-    if (ImGui::Button(tr(state, "Close", "Đóng"), {scaled(80.0f), 0.0f})) {
+    if (nstu::ui::wrapped_button(tr(state, "Close###ui-close", "Đóng###ui-close"), {scaled(80.0f), 0.0f})) {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
-}
-
-// The computer name is the only label a teacher reliably recognises in a
-// selection menu. The beacon sanitizes it again before it reaches the wire.
-std::string local_server_name() {
-    char name[MAX_COMPUTERNAME_LENGTH + 1]{};
-    DWORD length = MAX_COMPUTERNAME_LENGTH + 1;
-    if (GetComputerNameA(name, &length) && length > 0) {
-        return std::string(name, length);
-    }
-    return "NSTU";
-}
-
-// The room name is a persisted display hint, not a secret, so it lives in a
-// small plaintext file under the data root rather than the protected keyring. A
-// missing or unreadable file means "no room configured" and the beacon falls
-// back to the computer name. Only the first line is the label; trailing CR (a
-// CRLF file) and surrounding spaces are trimmed so a hand-edited file still
-// round-trips. The control plane sanitizes the value to the discovery bound
-// before it reaches the wire, so a corrupt file can only mangle the label,
-// never the pairing that the six-digit code secures.
-std::string load_room_name(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    std::string line;
-    std::getline(file, line);
-    if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
-    }
-    const auto first = line.find_first_not_of(" \t");
-    if (first == std::string::npos) {
-        return {};
-    }
-    const auto last = line.find_last_not_of(" \t");
-    return line.substr(first, last - first + 1);
-}
-
-// Six digits compared out loud across a room are easier to read in two groups.
-std::string grouped_code(const std::string& code) {
-    return code.size() == 6 ? code.substr(0, 3) + " " + code.substr(3) : code;
 }
 
 // The room-name field lets the operator label this server so a student machine
@@ -4536,10 +3891,10 @@ std::string grouped_code(const std::string& code) {
 // only routes, it never authorizes.
 void draw_room_name_field(DashboardState& state,
                           nstu::server::ServerControlPlane& control_plane) {
-    ImGui::TextUnformatted(tr(state,
+    ImGui::TextWrapped("%s", tr(state,
         "Room name (optional label shown to computers)",
         "Tên phòng (nhãn tùy chọn hiển thị cho máy)"));
-    ImGui::SetNextItemWidth(scaled(360.0f));
+    ImGui::SetNextItemWidth(std::min(scaled(360.0f), ImGui::GetContentRegionAvail().x));
     if (ImGui::InputText("##room-name", state.room_name_input.data(),
                          state.room_name_input.size())) {
         control_plane.set_server_name(state.room_name_input.data());
@@ -4561,7 +3916,7 @@ void draw_room_name_field(DashboardState& state,
                     " native_error=" + std::to_string(result.native_error));
         }
     }
-    ImGui::TextDisabled("%s", tr(state,
+    ImGui::TextWrapped("%s", tr(state,
         "Leave blank to use the computer name.",
         "Để trống để dùng tên máy tính."));
     if (!state.room_name_save_warning.empty())
@@ -4574,43 +3929,45 @@ void draw_room_name_field(DashboardState& state,
 // the actual student screen and deliberately approves before a key is issued.
 void draw_pairing_requests(DashboardState& state,
                            nstu::server::ServerControlPlane& control_plane) {
-    ImGui::TextUnformatted(tr(state,
+    ImGui::TextWrapped("%s", tr(state,
         "New computers can find this server while this window is open.",
         "Máy mới có thể tìm thấy máy "
         "chủ này khi cửa sổ này đang mở."));
-    ImGui::TextDisabled("%s", tr(state,
+    ImGui::TextWrapped("%s", tr(state,
         "Approve only if the code matches the one shown on that computer.",
         "Chỉ duyệt khi mã trùng với mã "
         "hiển thị trên máy đó."));
     ImGui::Separator();
     const auto pending = control_plane.pairing_requests();
+    const bool compact = ImGui::GetContentRegionAvail().x < scaled(640.0f) || g_reading_preset != 0;
+    ImGui::PushTextWrapPos(0.0f);
     if (pending.empty()) {
-        ImGui::Dummy({scaled(656.0f), scaled(8.0f)});
+        ImGui::Dummy({0, scaled(8.0f)});
         ImGui::TextDisabled("%s", tr(state, "Waiting for computers...",
                                      "Đang chờ máy..."));
-        ImGui::Dummy({scaled(656.0f), scaled(8.0f)});
-    } else if (ImGui::BeginTable("pairing-requests", 4,
+        ImGui::Dummy({0, scaled(8.0f)});
+    } else if (ImGui::BeginTable("pairing-requests", compact ? 1 : 4,
                                  ImGuiTableFlags_RowBg |
-                                     ImGuiTableFlags_SizingFixedFit)) {
-        ImGui::TableSetupColumn(tr(state, "Computer", "Máy"),
-                                ImGuiTableColumnFlags_WidthFixed,
-                                scaled(300.0f));
-        ImGui::TableSetupColumn(tr(state, "Code", "Mã"),
-                                ImGuiTableColumnFlags_WidthFixed,
-                                scaled(110.0f));
-        ImGui::TableSetupColumn(tr(state, "Time left", "Còn lại"),
-                                ImGuiTableColumnFlags_WidthFixed,
-                                scaled(70.0f));
-        ImGui::TableSetupColumn("##pairing-actions",
-                                ImGuiTableColumnFlags_WidthFixed,
-                                scaled(176.0f));
-        ImGui::TableHeadersRow();
+                                     ImGuiTableFlags_SizingStretchProp)) {
+        if (!compact) {
+            ImGui::TableSetupColumn(tr(state, "Computer###ui-computer", "Máy###ui-computer"),
+                                    ImGuiTableColumnFlags_WidthStretch, 3.0f);
+            ImGui::TableSetupColumn(tr(state, "Code###ui-code", "Mã###ui-code"),
+                                    ImGuiTableColumnFlags_WidthStretch, 1.4f);
+            ImGui::TableSetupColumn(tr(state, "Time left###ui-time-left", "Còn lại###ui-time-left"),
+                                    ImGuiTableColumnFlags_WidthStretch, 1.4f);
+            ImGui::TableSetupColumn("##pairing-actions",
+                                    ImGuiTableColumnFlags_WidthStretch, 2.4f);
+            ImGui::TableHeadersRow();
+        } else {
+            ImGui::TableSetupColumn("##pairing-request", ImGuiTableColumnFlags_WidthStretch);
+        }
         for (const auto& request : pending) {
             const auto view = nstu::ui::pairing_request_view(request);
             push_client_id(request.pairing_id);
-            ImGui::TableNextRow(0, scaled(46.0f));
+            ImGui::TableNextRow(0, std::max(scaled(46.0f), ImGui::GetFrameHeight()));
             ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(request.hostname.c_str());
+            ImGui::TextWrapped("%s", request.hostname.c_str());
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", request.address.c_str());
             }
@@ -4618,23 +3975,22 @@ void draw_pairing_requests(DashboardState& state,
             ImGui::TextDisabled("%s", view.awaiting_student
                 ? tr(state, "Waiting for student confirmation", "Đang chờ xác nhận từ học sinh")
                 : tr(state, "Ready for teacher approval", "Sẵn sàng để giáo viên duyệt"));
-            ImGui::TableSetColumnIndex(1);
+            if (!compact) ImGui::TableSetColumnIndex(1);
             if (g_heading_font != nullptr) {
                 ImGui::PushFont(g_heading_font);
             }
-            ImGui::TextUnformatted(
-                grouped_code(request.short_authentication_string).c_str());
+            ImGui::TextWrapped("%s",
+                format_grouped_sas_code(request.short_authentication_string).c_str());
             if (g_heading_font != nullptr) {
                 ImGui::PopFont();
             }
-            ImGui::TableSetColumnIndex(2);
-            ImGui::Text("%u s",
+            if (!compact) ImGui::TableSetColumnIndex(2);
+            ImGui::TextWrapped(tr(state, "%u s remaining", "Còn %u giây"),
                         static_cast<unsigned>(request.seconds_remaining));
-            ImGui::TableSetColumnIndex(3);
+            if (!compact) ImGui::TableSetColumnIndex(3);
             std::string error;
             ImGui::BeginDisabled(!view.can_approve);
-            if (ImGui::Button(tr(state, "Approve", "Duyệt"),
-                              {scaled(84.0f), scaled(30.0f)}) && view.can_approve) {
+            if (nstu::ui::wrapped_button(tr(state, "Approve###pairing-approve", "Duyệt###pairing-approve")) && view.can_approve) {
                 if (control_plane.approve_pairing(request.pairing_id,
                                                   &error)) {
                     state.pairing_status = request.hostname + " " +
@@ -4648,9 +4004,8 @@ void draw_pairing_requests(DashboardState& state,
                 }
             }
             ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button(tr(state, "Reject", "Từ chối"),
-                              {scaled(84.0f), scaled(30.0f)})) {
+            same_line_if_fits(tr(state, "Reject", "Từ chối"));
+            if (nstu::ui::wrapped_button(tr(state, "Reject###pairing-reject", "Từ chối###pairing-reject"))) {
                 if (control_plane.reject_pairing(request.pairing_id, &error)) {
                     state.pairing_status = request.hostname + " " +
                         tr(state, "was turned away.",
@@ -4665,6 +4020,7 @@ void draw_pairing_requests(DashboardState& state,
         }
         ImGui::EndTable();
     }
+    ImGui::PopTextWrapPos();
     if (!state.pairing_status.empty()) {
         ImGui::Separator();
         ImGui::TextWrapped("%s", state.pairing_status.c_str());
@@ -4679,7 +4035,7 @@ void draw_pairing_popup(DashboardState& state,
     bool focus_panel = false;
     const bool requested = state.utility_popup_request == UtilityPopup::pairing;
     if (requested) state.utility_popup_request = UtilityPopup::none;
-    if (requested || (show_trigger && ImGui::Button(
+    if (requested || (show_trigger && nstu::ui::wrapped_button(
             tr(state,
                state.pairing_panel_open ? "Pairing active###pairing-trigger" : "Add computers###pairing-trigger",
                state.pairing_panel_open ? "Đang ghép nối###pairing-trigger" : "Thêm máy###pairing-trigger"),
@@ -4704,8 +4060,10 @@ void draw_pairing_popup(DashboardState& state,
     }
 
     if (state.pairing_panel_open) {
+        const auto maximum = nstu::ui::layout::modal_maximum(ImGui::GetMainViewport()->WorkSize);
         const float pairing_width = std::min(
-            scaled(720.0f), ImGui::GetMainViewport()->WorkSize.x - scaled(32.0f));
+            scaled(720.0f), maximum.x);
+        ImGui::SetNextWindowSizeConstraints({0, 0}, maximum);
         ImGui::SetNextWindowSize({pairing_width, 0.0f}, ImGuiCond_FirstUseEver);
         if (focus_panel) {
             ImGui::SetNextWindowFocus();
@@ -4716,12 +4074,10 @@ void draw_pairing_popup(DashboardState& state,
                 &state.pairing_panel_open,
                 ImGuiWindowFlags_AlwaysAutoResize)) {
             const auto discovery = control_plane.pairing_discovery_stats();
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextColored(
-                discovery.beacon_enabled
-                    ? (g_dark_mode ? ImVec4{0.40f, 0.85f, 0.53f, 1.0f}
-                                       : ImVec4{0.10f, 0.55f, 0.24f, 1.0f})
-                    : (g_dark_mode ? ImVec4{0.96f, 0.76f, 0.34f, 1.0f}
-                                       : ImVec4{0.63f, 0.36f, 0.02f, 1.0f}),
+                nstu::ui::interim_color(discovery.beacon_enabled ? nstu::ui::ColorRole::success
+                                                                : nstu::ui::ColorRole::warning, g_dark_mode),
                 "%s", tr(state,
                            discovery.beacon_enabled
                                ? "Discovery active - listening for new computers"
@@ -4743,10 +4099,10 @@ void draw_pairing_popup(DashboardState& state,
             ImGui::Separator();
             draw_pairing_requests(state, control_plane);
             ImGui::Separator();
-            if (ImGui::Button(tr(state, "Done", "Xong"),
-                              {scaled(110.0f), scaled(30.0f)})) {
+            if (nstu::ui::wrapped_button(tr(state, "Done###pairing-done", "Xong###pairing-done"))) {
                 state.pairing_panel_open = false;
             }
+            ImGui::PopTextWrapPos();
         }
         ImGui::End();
     }
@@ -4785,19 +4141,12 @@ void scan_exam_packages(DashboardState& state) {
     }
 }
 
-void copy_bounded_string(char* dest, std::size_t dest_size, std::string_view src) noexcept {
-    if (dest == nullptr || dest_size == 0) return;
-    const std::size_t count = std::min(dest_size - 1, src.size());
-    std::memcpy(dest, src.data(), count);
-    dest[count] = '\0';
-}
-
 void select_exam_package(DashboardState& state, std::size_t index) {
     if (index >= state.discovered_packages.size()) return;
     const std::string& path_str = state.discovered_packages[index];
     state.selected_package_index = static_cast<int>(index);
 
-    copy_bounded_string(state.exam_package_root.data(), state.exam_package_root.size(), path_str);
+    copy_bounded_cstr(state.exam_package_root.data(), state.exam_package_root.size(), path_str);
 
     std::filesystem::path p(path_str);
     std::error_code ec;
@@ -4813,13 +4162,13 @@ void select_exam_package(DashboardState& state, std::size_t index) {
                 auto q2 = text.find('\"', q1 + 1);
                 if (q1 != std::string::npos && q2 != std::string::npos) {
                     std::string id = text.substr(q1 + 1, q2 - q1 - 1);
-                    copy_bounded_string(state.exam_package_id.data(), state.exam_package_id.size(), id);
+                    copy_bounded_cstr(state.exam_package_id.data(), state.exam_package_id.size(), id);
                 }
             }
         }
     } else {
         std::string stem = p.stem().string();
-        copy_bounded_string(state.exam_package_id.data(), state.exam_package_id.size(), stem);
+        copy_bounded_cstr(state.exam_package_id.data(), state.exam_package_id.size(), stem);
     }
 }
 
@@ -4907,6 +4256,7 @@ void draw_exam_panel(
     const std::vector<nstu::server::ClientRecord>& clients,
     const nstu::server::ClientRecord* selected_client, DashboardState& state,
     nstu::server::ServerControlPlane& control_plane) {
+    ImGui::PushTextWrapPos(0.0f);
     if (g_heading_font != nullptr) ImGui::PushFont(g_heading_font);
     ImGui::TextWrapped("%s", tr(state, "Teacher Exam Operator Console", "Bảng điều khiển kỳ thi"));
     if (g_heading_font != nullptr) ImGui::PopFont();
@@ -4920,16 +4270,15 @@ void draw_exam_panel(
 
     // 1. Package Discovery & Selection Card
     ImGui::TextUnformatted(tr(state, "1. Staged Assessment Package", "1. Gói đề thi"));
-    if (ImGui::Button(tr(state, "Scan Packages", "Quét gói thi"), {scaled(140.0f), 0})) {
+    if (nstu::ui::wrapped_button(tr(state, "Scan Packages###ui-scan-packages", "Quét gói thi###ui-scan-packages"))) {
         scan_exam_packages(state);
     }
-    ImGui::SameLine();
     if (!state.discovered_packages.empty()) {
         const char* current_pkg = (state.selected_package_index >= 0 &&
                                    state.selected_package_index < static_cast<int>(state.discovered_packages.size()))
             ? state.discovered_packages[state.selected_package_index].c_str()
             : tr(state, "Select discovered package...", "Chọn gói đã tìm thấy...");
-        ImGui::SetNextItemWidth(scaled(380.0f));
+        ImGui::SetNextItemWidth(std::min(scaled(380.0f), ImGui::GetContentRegionAvail().x));
         if (ImGui::BeginCombo("##pkg-picker", current_pkg)) {
             for (std::size_t i = 0; i < state.discovered_packages.size(); ++i) {
                 const bool is_selected = (state.selected_package_index == static_cast<int>(i));
@@ -4948,18 +4297,18 @@ void draw_exam_panel(
     ImGui::InputTextWithHint("##exam-package-root", tr(state, "Package root on client", "Thư mục gói trên máy client"),
                              state.exam_package_root.data(), state.exam_package_root.size());
     ImGui::SetNextItemWidth(std::min(scaled(420.0f), ImGui::GetContentRegionAvail().x));
-    ImGui::InputTextWithHint("##exam-package-id", "Package ID",
+    ImGui::InputTextWithHint("##exam-package-id", tr(state, "Package ID", "Mã gói đề"),
                              state.exam_package_id.data(), state.exam_package_id.size());
     ImGui::SetNextItemWidth(std::min(scaled(420.0f), ImGui::GetContentRegionAvail().x));
     ImGui::InputTextWithHint("##exam-candidate-id", tr(state, "Candidate ID for selected computer", "Mã thí sinh cho máy được chọn"),
                              state.exam_candidate_id.data(), state.exam_candidate_id.size());
     ImGui::SetNextItemWidth(std::min(scaled(720.0f), ImGui::GetContentRegionAvail().x));
-    ImGui::InputTextWithHint("##exam-digest", "Content SHA-256",
+    ImGui::InputTextWithHint("##exam-digest", tr(state, "Content SHA-256", "SHA-256 nội dung"),
                              state.exam_digest_hex.data(), state.exam_digest_hex.size());
     ImGui::TextWrapped("%s", tr(state,
         "Selected load uses the entered candidate ID. All-online load uses each computer's hostname. Scanning/selecting a package does not calculate its digest or stage files on clients.",
         "Mở trên máy chọn dùng mã thí sinh đã nhập. Mở trên tất cả máy online dùng tên từng máy. Quét/chọn gói không tính digest hoặc triển khai file lên máy client."));
-    ImGui::Checkbox(tr(state, "Computer science package", "Gói thi khoa học máy tính"), &state.exam_programming_package);
+    nstu::ui::wrapped_checkbox("exam-programming-package", tr(state, "Computer science package", "Gói thi khoa học máy tính"), &state.exam_programming_package);
     if (state.exam_programming_package) ImGui::TextWrapped("%s", tr(state,
         "Load verifies a local staged copy at the same path and digest. The package determines Practice, Exam or Contest and its duration. Judging remains unavailable until the dedicated judgehost is prepared.",
         "Mở đề xác minh bản triển khai cục bộ có cùng đường dẫn và digest. Gói đề xác định Luyện tập, Thi hoặc Cuộc thi và thời lượng. Chấm bài chưa khả dụng cho đến khi máy chấm chuyên dụng được chuẩn bị."));
@@ -4989,7 +4338,7 @@ void draw_exam_panel(
 
     // Load on Selected
     ImGui::BeginDisabled(!selected_online || selected_has_active || state.exam_action.busy());
-    if (ImGui::Button(tr(state, "Load on Selected Machine", "Mở trên máy chọn"), {scaled(200.0f), 0})) {
+    if (nstu::ui::wrapped_button(tr(state, "Load on Selected Machine###ui-load-on-selected-machine", "Mở trên máy chọn###ui-load-on-selected-machine"))) {
         nstu::security::Sha256Digest digest{};
         if (!nstu::ui::parse_sha256_hex(state.exam_digest_hex.data(), digest)) {
             state.control_status = tr(state,
@@ -5018,8 +4367,8 @@ void draw_exam_panel(
     }
     ImGui::EndDisabled();
 
-    ImGui::SameLine();
     // Load for ALL online
+    same_line_if_fits(tr(state, "Load on ALL Online Computers", "Mở trên TẤT CẢ máy online"));
     bool any_online_unlaunched = false;
     for (const auto& cl : clients) {
         if (cl.status == nstu::server::ClientStatus::online &&
@@ -5029,7 +4378,7 @@ void draw_exam_panel(
         }
     }
     ImGui::BeginDisabled(!any_online_unlaunched || state.exam_action.busy());
-    if (ImGui::Button(tr(state, "Load on ALL Online Computers", "Mở trên TẤT CẢ máy online"), {scaled(220.0f), 0})) {
+    if (nstu::ui::wrapped_button(tr(state, "Load on ALL Online Computers###ui-load-on-all-online-computers", "Mở trên TẤT CẢ máy online###ui-load-on-all-online-computers"))) {
         nstu::security::Sha256Digest digest{};
         if (!nstu::ui::parse_sha256_hex(state.exam_digest_hex.data(), digest)) {
             state.control_status = tr(state,
@@ -5073,10 +4422,10 @@ void draw_exam_panel(
     }
     ImGui::EndDisabled();
 
-    ImGui::SameLine();
     // Begin All Ready
+    same_line_if_fits(tr(state, "Begin All Ready Candidates", "Bắt đầu tất cả máy sẵn sàng"));
     ImGui::BeginDisabled(ready_clients.empty() || state.exam_action.busy());
-    if (ImGui::Button(tr(state, "Begin All Ready Candidates", "Bắt đầu tất cả máy sẵn sàng"), {scaled(220.0f), 0})) {
+    if (nstu::ui::wrapped_button(tr(state, "Begin All Ready Candidates###ui-begin-all-ready-candidates", "Bắt đầu tất cả máy sẵn sàng###ui-begin-all-ready-candidates"))) {
         const std::string prefix = tr(state, "Begin requests queued for ", "Đã xếp hàng yêu cầu bắt đầu cho ");
         const std::string suffix = tr(state, " candidates.", " thí sinh.");
         queue_exam_action(state, [&control_plane, ready_clients, prefix, suffix] {
@@ -5088,10 +4437,10 @@ void draw_exam_panel(
     }
     ImGui::EndDisabled();
 
-    ImGui::SameLine();
     // Stop All
+    same_line_if_fits(tr(state, "Stop ALL Exams", "Dừng TOÀN BỘ bài thi"));
     ImGui::BeginDisabled(active_states.empty() || state.exam_action.busy());
-    if (ImGui::Button(tr(state, "Stop ALL Exams", "Dừng TOÀN BỘ bài thi"), {scaled(160.0f), 0})) {
+    if (nstu::ui::wrapped_button(tr(state, "Stop ALL Exams###ui-stop-all-exams", "Dừng TOÀN BỘ bài thi###ui-stop-all-exams"))) {
         const std::string prefix = tr(state, "Stop requests queued for ", "Đã xếp hàng yêu cầu dừng cho ");
         const std::string suffix = tr(state, " computers.", " máy tính.");
         queue_exam_action(state, [&control_plane, active_states, prefix, suffix] {
@@ -5112,13 +4461,17 @@ void draw_exam_panel(
     if (clients.empty()) {
         ImGui::TextDisabled("%s", tr(state, "No student computers connected to server.", "Chưa có máy sinh viên kết nối."));
     } else if (ImGui::BeginTable("exam-cohort-table", 6,
-                                 ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
-        ImGui::TableSetupColumn(tr(state, "Computer", "Máy"), ImGuiTableColumnFlags_WidthFixed, scaled(200.0f));
-        ImGui::TableSetupColumn(tr(state, "Address", "Địa chỉ"), ImGuiTableColumnFlags_WidthFixed, scaled(120.0f));
-        ImGui::TableSetupColumn(tr(state, "Candidate", "Thí sinh"), ImGuiTableColumnFlags_WidthFixed, scaled(150.0f));
-        ImGui::TableSetupColumn(tr(state, "Phase", "Trạng thái"), ImGuiTableColumnFlags_WidthFixed, scaled(140.0f));
-        ImGui::TableSetupColumn(tr(state, "Authorization", "Ủy quyền"), ImGuiTableColumnFlags_WidthFixed, scaled(140.0f));
-        ImGui::TableSetupColumn(tr(state, "Actions", "Thao tác"), ImGuiTableColumnFlags_WidthFixed, scaled(160.0f));
+                                 ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                     ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY,
+                                 {0, scaled(260.0f)})) {
+        const std::array<const char*, 6> headers{tr(state, "Computer###exam-computer", "Máy###exam-computer"),
+            tr(state, "Address###exam-address", "Địa chỉ###exam-address"), tr(state, "Candidate###exam-candidate", "Thí sinh###exam-candidate"),
+            tr(state, "Phase###exam-phase", "Trạng thái###exam-phase"), tr(state, "Authorization###exam-authorization", "Ủy quyền###exam-authorization"),
+            tr(state, "Actions###exam-actions", "Thao tác###exam-actions")};
+        constexpr std::array<float, 6> widths{200.0f, 120.0f, 150.0f, 140.0f, 140.0f, 160.0f};
+        for (std::size_t column = 0; column < headers.size(); ++column)
+            ImGui::TableSetupColumn(headers[column], ImGuiTableColumnFlags_WidthFixed,
+                std::max(scaled(widths[column]), ImGui::CalcTextSize(headers[column], nullptr, true).x + ImGui::GetStyle().CellPadding.x * 2.0f));
         ImGui::TableHeadersRow();
 
         for (const auto& client : clients) {
@@ -5155,32 +4508,31 @@ void draw_exam_panel(
                     ImGui::TextDisabled("%s", tr(state, "Idle", "Sẵn sàng nhận đề"));
                 }
             } else if (it_exam->begun) {
-                ImGui::TextColored(ImVec4{0.2f, 0.8f, 0.2f, 1.0f}, "%s", tr(state, "Begun", "Đã bắt đầu"));
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode), "%s", tr(state, "Begun", "Đã bắt đầu"));
             } else if (it_exam->ready) {
-                ImGui::TextColored(ImVec4{0.9f, 0.8f, 0.1f, 1.0f}, "%s", tr(state, "Ready to Begin", "Đã sẵn sàng"));
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::warning, g_dark_mode), "%s", tr(state, "Ready to Begin", "Đã sẵn sàng"));
             } else {
-                ImGui::TextColored(ImVec4{0.3f, 0.7f, 1.0f, 1.0f}, "%s", tr(state, "Loading Package", "Đang tải đề"));
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::info, g_dark_mode), "%s", tr(state, "Loading Package", "Đang tải đề"));
             }
 
             // Col 4: Authorization
             ImGui::TableSetColumnIndex(4);
             if (is_exam_active && control_plane.is_exam_instructor_authorized(client.id)) {
-                ImGui::TextColored(ImVec4{0.2f, 0.8f, 0.2f, 1.0f}, "%s", tr(state, "Instructor Verified", "GV Xác nhận"));
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode), "%s", tr(state, "Instructor Verified", "GV Xác nhận"));
             } else if (control_plane.requires_instructor_ticket()) {
-                ImGui::TextColored(ImVec4{0.9f, 0.4f, 0.2f, 1.0f}, "%s", tr(state, "Ticket Required", "Cần vé GV"));
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::warning, g_dark_mode), "%s", tr(state, "Ticket Required", "Cần vé GV"));
             } else {
                 ImGui::TextDisabled("%s", tr(state, "Standard", "Tiêu chuẩn"));
             }
 
             // Col 5: Actions
             ImGui::TableSetColumnIndex(5);
-            if (ImGui::SmallButton(tr(state, "Select", "Chọn"))) {
+            if (nstu::ui::wrapped_button(tr(state, "Select###ui-select", "Chọn###ui-select"))) {
                 state.selected_client_id = client.id;
             }
             if (is_exam_active && it_exam->ready && !it_exam->begun) {
-                ImGui::SameLine();
                 ImGui::BeginDisabled(state.exam_action.busy());
-                if (ImGui::SmallButton(tr(state, "Begin", "Bắt đầu"))) {
+                if (nstu::ui::wrapped_button(tr(state, "Begin###ui-begin", "Bắt đầu###ui-begin"))) {
                     const auto id = client.id;
                     const std::string success = tr(state, "Begin request queued.", "Đã xếp hàng yêu cầu bắt đầu.");
                     queue_exam_action(state, [&control_plane, id, success] { std::string error; return control_plane.begin_exam(id, 0, &error) ? success : error; });
@@ -5188,9 +4540,8 @@ void draw_exam_panel(
                 ImGui::EndDisabled();
             }
             if (is_exam_active) {
-                ImGui::SameLine();
                 ImGui::BeginDisabled(state.exam_action.busy());
-                if (ImGui::SmallButton(tr(state, "Stop", "Dừng"))) {
+                if (nstu::ui::wrapped_button(tr(state, "Stop###ui-stop", "Dừng###ui-stop"))) {
                     const auto id = client.id;
                     const std::string success = tr(state, "Stop request queued.", "Đã xếp hàng yêu cầu dừng.");
                     queue_exam_action(state, [&control_plane, id, success] { std::string error; return control_plane.stop_exam(id, &error) ? success : error; });
@@ -5212,18 +4563,18 @@ void draw_exam_panel(
     ImGui::TextWrapped("%s", tr(state,
         "Demonstration export uses sample grades, empty responses, sample audit events and a test sealing key. It does not export candidate results.",
         "File minh họa dùng điểm mẫu, câu trả lời trống, sự kiện kiểm toán mẫu và khóa niêm phong thử nghiệm. File không xuất kết quả của thí sinh."));
-    if (ImGui::Button(tr(state, "Generate Sealed Export (.nstugrade)", "Tạo file niêm phong (.nstugrade)"), {scaled(260.0f), 0})) {
+    if (nstu::ui::wrapped_button(tr(state, "Generate Sealed Export (.nstugrade)###ui-generate-sealed-export-nstugrade", "Tạo file niêm phong (.nstugrade)###ui-generate-sealed-export-nstugrade"))) {
         generate_sealed_cohort_export(state, control_plane);
     }
     if (!state.last_export_path.empty()) {
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4{0.2f, 0.8f, 0.2f, 1.0f}, "%s: %s",
+        ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode), "%s: %s",
                            tr(state, "Last exported to", "Đã lưu vào"), state.last_export_path.c_str());
     }
+    ImGui::PopTextWrapPos();
 }
 
 float shell_action_width(const char* label) {
-    return ImGui::CalcTextSize(label).x +
+    return ImGui::CalcTextSize(label, nullptr, true).x +
            ImGui::GetStyle().FramePadding.x * 2.0f;
 }
 
@@ -5267,7 +4618,7 @@ bool draw_shell_action_button(const char* id, const char* label,
             nstu::ui::interim_color(nstu::ui::ColorRole::selected_text, g_dark_mode));
     }
     const std::string caption = std::string(label) + "###action";
-    const bool activated = ImGui::Button(caption.c_str(), {width, 0.0f});
+    const bool activated = nstu::ui::wrapped_button(caption.c_str(), {width, 0.0f});
     if (selected) {
         ImGui::PopStyleColor(2);
     }
@@ -5426,19 +4777,82 @@ void draw_menu_strip(DashboardState& state, bool,
     ImGui::PopStyleVar();
 }
 
+void draw_annotation_tools(DashboardState& state) {
+    ImGui::TextWrapped("%s", tr(state, "Overlay tools", "Công cụ lớp phủ"));
+    const char* tool_items =
+        state.language == Language::vietnamese
+            ? "Bút\0Thước\0Mũi tên\0Hình chữ nhật\0Elip\0Tẩy\0"
+            : "Pen\0Ruler\0Arrow\0Rectangle\0Ellipse\0Eraser\0";
+    int tool_index = static_cast<int>(state.annotation_tool);
+    ImGui::TextWrapped("%s", tr(state, "Tool", "Công cụ"));
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+    if (ImGui::Combo("##annotation-tool", &tool_index,
+                     tool_items)) {
+        state.annotation_tool = static_cast<AnnotationTool>(
+            std::clamp(tool_index, 0,
+                       static_cast<int>(AnnotationTool::eraser)));
+        state.annotation_dragging = false;
+    }
+    float custom_color[4]{
+        ((state.annotation_rgba >> 24u) & 0xffu) / 255.0f,
+        ((state.annotation_rgba >> 16u) & 0xffu) / 255.0f,
+        ((state.annotation_rgba >> 8u) & 0xffu) / 255.0f,
+        (state.annotation_rgba & 0xffu) / 255.0f};
+    ImGui::TextWrapped("%s", tr(state, "Color", "Màu"));
+    if (ImGui::ColorEdit4("##annotation-color", custom_color,
+                          ImGuiColorEditFlags_NoInputs |
+                              ImGuiColorEditFlags_AlphaBar)) {
+        const auto channel = [](float value) {
+            return static_cast<std::uint32_t>(
+                std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
+        };
+        state.annotation_rgba = (channel(custom_color[0]) << 24u) |
+                                (channel(custom_color[1]) << 16u) |
+                                (channel(custom_color[2]) << 8u) |
+                                channel(custom_color[3]);
+    }
+    ImGui::TextWrapped("%s", tr(state, "Quick colors", "Màu nhanh"));
+    float used = 0.0f;
+    bool first = true;
+    const float available = ImGui::GetContentRegionAvail().x;
+    constexpr std::array<std::uint32_t, 4> colors{
+        0xe5484dffu, 0xf2c94cffu, 0x2f80edffu, 0x27ae60ffu};
+    for (std::size_t index = 0; index < colors.size(); ++index) {
+        shell_next_item(ImGui::GetFrameHeight(), used, first, available);
+        const auto color = colors[index];
+        const ImVec4 display{
+            ((color >> 24u) & 0xffu) / 255.0f,
+            ((color >> 16u) & 0xffu) / 255.0f,
+            ((color >> 8u) & 0xffu) / 255.0f, 1.0f};
+        ImGui::PushID(static_cast<int>(index));
+        if (ImGui::ColorButton("##pen-color", display,
+                               ImGuiColorEditFlags_NoTooltip,
+                               {ImGui::GetFrameHeight(), ImGui::GetFrameHeight()})) {
+            state.annotation_rgba = color;
+        }
+        ImGui::PopID();
+    }
+    ImGui::TextWrapped("%s", tr(state, "Thickness", "Độ dày"));
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+    ImGui::SliderInt("##annotation-thickness",
+                     &state.annotation_thickness, 2, 12);
+}
+
 void draw_ribbon(const std::vector<nstu::server::ClientRecord>& clients,
                  const nstu::server::ClientRecord* selected_client,
                  DashboardState& state,
                  nstu::server::ServerControlPlane& control_plane) {
-    if (state.view == DashboardView::contests) return;
+    if (state.view != DashboardView::room_screens && state.view != DashboardView::selected_client) return;
     const bool has_clients = !clients.empty();
     const bool checked = has_clients && !state.checked_client_ids.empty();
     const bool focus = state.view == DashboardView::selected_client;
     const bool classroom = state.view == DashboardView::room_screens;
     const char* lock_label = tr(state, "Lock selected", "Khóa máy đã chọn");
     const char* unlock_label = tr(state, "Unlock selected", "Mở máy đã chọn");
-    const char* draw_label = tr(state, "Draw", "Vẽ");
+    const char* draw_label = state.annotation_enabled
+        ? tr(state, "Finish drawing", "Kết thúc vẽ") : tr(state, "Draw", "Vẽ");
     const char* clear_label = tr(state, "Clear drawing", "Xóa nét vẽ");
+    const char* tools_label = tr(state, "Drawing tools", "Công cụ vẽ");
     bool unread_chat = false;
     for (const auto& client : clients) {
         if (client_has_unread_chat(state, client.id)) {
@@ -5447,7 +4861,7 @@ void draw_ribbon(const std::vector<nstu::server::ClientRecord>& clients,
         }
     }
     const char* chat_label = unread_chat
-        ? tr(state, "Chat (new)", "Chat (mới)") : tr(state, "Chat", "Chat");
+        ? tr(state, "Chat (new)", "Trò chuyện (mới)") : tr(state, "Chat", "Trò chuyện");
     const char* broadcast_label = state.broadcast_enabled
         ? tr(state, "Stop broadcast", "Dừng phát")
         : tr(state, "Broadcast", "Phát màn hình");
@@ -5460,6 +4874,7 @@ void draw_ribbon(const std::vector<nstu::server::ClientRecord>& clients,
         widths.push_back(shell_action_width(draw_label));
         widths.push_back(shell_action_width(clear_label));
         widths.push_back(shell_action_width(chat_label));
+        if (state.annotation_enabled) widths.push_back(shell_action_width(tools_label));
     }
     widths.push_back(shell_action_width(broadcast_label));
     widths.push_back(shell_action_width(more_label));
@@ -5475,8 +4890,7 @@ void draw_ribbon(const std::vector<nstu::server::ClientRecord>& clients,
         scaled(nstu::ui::spacing::xs * 2.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                        {inset, scaled(nstu::ui::spacing::xs)});
-    if (ImGui::BeginChild("shell-commands", {0, height}, ImGuiChildFlags_AlwaysUseWindowPadding,
-                         ImGuiWindowFlags_NoScrollbar)) {
+    if (ImGui::BeginChild("shell-commands", {0, height}, ImGuiChildFlags_AlwaysUseWindowPadding)) {
         float used = 0.0f;
         bool first = true;
         const float available = ImGui::GetContentRegionAvail().x;
@@ -5502,13 +4916,23 @@ void draw_ribbon(const std::vector<nstu::server::ClientRecord>& clients,
             }
             if (action("clear-client", clear_label, selected_client != nullptr)) {
                 std::string error;
-                state.control_status = control_plane.clear_overlay(
-                                           selected_client->id, &error)
-                    ? tr(state, "Student overlay cleared.", "Đã xóa lớp vẽ.")
-                    : error;
+                const bool cleared = control_plane.clear_overlay(selected_client->id, &error);
+                state.control_status = cleared
+                    ? tr(state, "Student overlay cleared.", "Đã xóa lớp vẽ trên máy học sinh.") : error;
+                if (!cleared) record_operation_failure("Overlay", "Clear command failed", error);
             }
             if (action("chat-client", chat_label, selected_client != nullptr)) {
                 state.view = DashboardView::selected_client;
+                state.focus_chat_input = true;
+            }
+            if (state.annotation_enabled && action("drawing-tools", tools_label, selected_client != nullptr))
+                ImGui::OpenPopup("drawing-tools");
+            const auto maximum = nstu::ui::layout::modal_maximum(ImGui::GetMainViewport()->WorkSize);
+            ImGui::SetNextWindowSizeConstraints({0, 0}, maximum);
+            ImGui::SetNextWindowSize({std::min(scaled(360.0f), maximum.x), 0}, ImGuiCond_Appearing);
+            if (ImGui::BeginPopup("drawing-tools")) {
+                draw_annotation_tools(state);
+                ImGui::EndPopup();
             }
         }
         if (action("broadcast-room", broadcast_label, has_clients,
@@ -5546,21 +4970,11 @@ void draw_ribbon(const std::vector<nstu::server::ClientRecord>& clients,
             }
             if (ImGui::BeginMenu(tr(state, "Selected computer###selected", "Máy đang chọn###selected"),
                                  selected_client != nullptr)) {
-                const std::string draw_menu = std::string(draw_label) + "###selected-draw";
-                const std::string clear_menu = std::string(clear_label) + "###selected-clear";
                 const std::string chat_menu = std::string(chat_label) + "###selected-chat";
-                if (ImGui::MenuItem(draw_menu.c_str(), nullptr, state.annotation_enabled, focus)) {
-                    state.annotation_enabled = !state.annotation_enabled;
-                    state.annotation_dragging = false;
+                if (ImGui::MenuItem(chat_menu.c_str())) {
+                    state.view = DashboardView::selected_client;
+                    state.focus_chat_input = true;
                 }
-                if (ImGui::MenuItem(clear_menu.c_str())) {
-                    std::string error;
-                    state.control_status = control_plane.clear_overlay(
-                                               selected_client->id, &error)
-                        ? tr(state, "Student overlay cleared.", "Đã xóa lớp vẽ.")
-                        : error;
-                }
-                if (ImGui::MenuItem(chat_menu.c_str())) state.view = DashboardView::selected_client;
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu(tr(state, "Whole room###room", "Toàn phòng###room"), has_clients)) {
@@ -5608,7 +5022,7 @@ void draw_ribbon(const std::vector<nstu::server::ClientRecord>& clients,
 void draw_workspace_toolbar(
     const std::vector<nstu::server::ClientRecord>& clients,
     DashboardState& state) {
-    if (state.view == DashboardView::contests) return;
+    if (state.view != DashboardView::room_screens && state.view != DashboardView::selected_client) return;
     const float available = ImGui::GetContentRegionAvail().x;
     float used = 0.0f;
     bool first = true;
@@ -5634,7 +5048,8 @@ void draw_workspace_toolbar(
     if (ImGui::BeginCombo("##room-filter", filters[static_cast<std::size_t>(state.room_filter)])) {
         for (std::size_t index = 0; index < filters.size(); ++index) {
             const auto filter = static_cast<RoomFilter>(index);
-            if (ImGui::Selectable(filters[index], state.room_filter == filter)) {
+            const std::string caption = std::string(filters[index]) + "###filter-" + std::to_string(index);
+            if (ImGui::Selectable(caption.c_str(), state.room_filter == filter)) {
                 state.room_filter = filter;
                 if (filter == RoomFilter::offline) state.show_offline = true;
             }
@@ -5737,9 +5152,10 @@ void draw_navigation_rail(
                  g_contest_semantics.generation = g_contest_workspace_generation;
                  auto& navigation = g_contest_semantics.pane("pane", tr(state, "Workspace choices", "Các không gian làm việc"), accessibility::Kind::pane, ImGui::GetCurrentWindow()->InnerRect);
                  g_contest_semantics.parent = navigation.key;
-                const auto destination = [&](const char* label, DashboardView view, bool enabled = true) {
-                    ImGui::BeginDisabled(!enabled);
-                     bool pressed = ImGui::Selectable(label, state.view == view);
+                 const auto destination = [&](const char* label, DashboardView view, bool enabled = true) {
+                     ImGui::BeginDisabled(!enabled);
+                     const std::string caption = std::string(label) + "###destination-" + std::to_string(static_cast<int>(view));
+                     bool pressed = ImGui::Selectable(caption.c_str(), state.view == view);
                      auto& node = g_contest_semantics.item("destination-" + std::to_string(static_cast<int>(view)), label, accessibility::Kind::button);
                      node.enabled = enabled; contest_semantic_focus(node);
                      if (contest_semantic_request(node, accessibility::Action::invoke)) { pressed = true; ImGui::CloseCurrentPopup(); }
@@ -5760,22 +5176,25 @@ void draw_navigation_rail(
                     destination(tr(state, "Fleet Health", "Hệ thống"), DashboardView::fleet_health);
                 ImGui::Separator();
                 const auto utility = [&](const char* label, UtilityPopup popup) {
-                    if (ImGui::Selectable(label)) state.utility_popup_request = popup;
+                    const std::string caption = std::string(label) + "###utility-" + std::to_string(static_cast<int>(popup));
+                    if (ImGui::Selectable(caption.c_str())) state.utility_popup_request = popup;
                 };
-                if (state.view != DashboardView::contests) {
+                if (state.view == DashboardView::room_screens || state.view == DashboardView::selected_client) {
                     utility(tr(state, "Actions", "Thao tác"), UtilityPopup::actions);
+                }
+                if (state.view == DashboardView::room_screens || state.view == DashboardView::selected_client) {
                     utility(tr(state, "View options", "Tùy chọn hiển thị"), UtilityPopup::view_options);
                 }
                 if (!state.contest_only) utility(tr(state, "Add computers", "Thêm máy"), UtilityPopup::pairing);
                 utility(tr(state, "Settings", "Cài đặt"), UtilityPopup::settings);
                 utility(tr(state, "Operator role", "Vai trò"), UtilityPopup::role);
                 if (diagnostics) utility(tr(state, "Diagnostics", "Chẩn đoán"), UtilityPopup::diagnostics);
-                ImGui::Checkbox(tr(state, "Show offline", "Hiện ngoại tuyến"), &state.show_offline);
+                ImGui::Checkbox(tr(state, "Show offline###ui-show-offline", "Hiện ngoại tuyến###ui-show-offline"), &state.show_offline);
                 ImGui::EndCombo();
             }
             if (selector_row) {
                 ImGui::TableSetColumnIndex(1);
-                const bool pressed = ImGui::Button(tr(state, "Settings###settings-trigger", "Cài đặt###settings-trigger"));
+                const bool pressed = nstu::ui::wrapped_button(tr(state, "Settings###settings-trigger", "Cài đặt###settings-trigger"));
                 const auto& launcher = capture_settings_item(settings_launcher, 0, tr(state, "Settings", "Cài đặt"), accessibility::Kind::button);
                 settings_item_focus(launcher);
                 const bool invoked = settings_command(launcher, accessibility::Action::invoke);
@@ -5849,6 +5268,7 @@ void draw_navigation_rail(
         ImGui::SetNextWindowSize({maximum.x, 0}, ImGuiCond_Appearing);
         if (ImGui::BeginPopup("compact-actions")) {
             draw_ribbon(clients, selected_client, state, control_plane);
+            if (state.focus_chat_input) ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
         ImGui::SetNextWindowSizeConstraints({0, 0}, maximum);
@@ -5888,7 +5308,10 @@ void draw_status_bar(const std::vector<nstu::server::ClientRecord>& clients,
                                     ImGui::GetStyle().ItemSpacing.x;
             if (remaining > ImGui::GetFrameHeight()) {
                 const std::string label = state.control_status + "###shell-result";
-                if (ImGui::Button(label.c_str(), {remaining, 0}))
+                ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {0.0f, 0.5f});
+                const bool pressed = ImGui::Button(label.c_str(), {remaining, 0});
+                ImGui::PopStyleVar();
+                if (pressed)
                     ImGui::OpenPopup("shell-result-popup");
                 if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
                     ImGui::SetTooltip("%s", state.control_status.c_str());
@@ -5919,7 +5342,7 @@ void draw_bulk_action_confirmation_popup(
     DashboardState& state,
     nstu::server::ServerControlPlane& control_plane) {
     if (state.bulk_confirmation_open) {
-        ImGui::OpenPopup("bulk-action-confirmation");
+        ImGui::OpenPopup("###bulk-action-confirmation");
     }
     const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
     const float inset = scaled(nstu::ui::geometry::dialog_inset);
@@ -5927,7 +5350,7 @@ void draw_bulk_action_confirmation_popup(
                          std::max(1.0f, work.y - inset * 2.0f)};
     ImGui::SetNextWindowSizeConstraints(
         {std::min(scaled(nstu::ui::geometry::dialog_width), maximum.x), 0}, maximum);
-    if (!ImGui::BeginPopupModal("bulk-action-confirmation", nullptr,
+    if (!ImGui::BeginPopupModal(tr(state, "Confirm action###bulk-action-confirmation", "Xác nhận thao tác###bulk-action-confirmation"), nullptr,
                                 ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
     }
@@ -6014,12 +5437,12 @@ void draw_bulk_action_confirmation_popup(
 
         ImGui::TextDisabled("%s", tr(state, "Presets:", "Mẫu nhanh:"));
         ImGui::SameLine();
-        if (ImGui::SmallButton("LMS")) {
+        if (nstu::ui::wrapped_button("LMS")) {
             strcpy_s(state.launch_url_input.data(), state.launch_url_input.size(),
                      "https://lms.nstu.edu.vn");
         }
         ImGui::SameLine();
-        if (ImGui::SmallButton("Docs")) {
+        if (nstu::ui::wrapped_button(tr(state, "Docs###preset-docs", "Tài liệu###preset-docs"))) {
             strcpy_s(state.launch_url_input.data(), state.launch_url_input.size(),
                      "https://docs.nstu.edu.vn");
         }
@@ -6028,7 +5451,7 @@ void draw_bulk_action_confirmation_popup(
         url_valid = nstu::url::is_valid_launch_url(current_url, &url_validation_err);
         if (!url_valid) {
             ImGui::Spacing();
-            ImGui::TextColored(ImVec4{1.0f, 0.4f, 0.4f, 1.0f}, "%s: %s",
+            ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::danger, g_dark_mode), "%s: %s",
                                tr(state, "Invalid URL", "URL không hợp lệ"),
                                url_validation_err.c_str());
         }
@@ -6081,7 +5504,7 @@ void draw_bulk_action_confirmation_popup(
         }
         if (!file_dist_valid) {
             ImGui::Spacing();
-            ImGui::TextColored(ImVec4{1.0f, 0.4f, 0.4f, 1.0f}, "%s: %s",
+            ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::danger, g_dark_mode), "%s: %s",
                                tr(state, "Invalid File", "Tệp không hợp lệ"),
                                file_dist_validation_err.c_str());
         }
@@ -6107,7 +5530,7 @@ void draw_bulk_action_confirmation_popup(
 
     if (is_power_action && !power_role_authorized) {
         ImGui::Spacing();
-        ImGui::TextColored(ImVec4{1.0f, 0.4f, 0.4f, 1.0f}, "%s: %s",
+        ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::danger, g_dark_mode), "%s: %s",
             tr(state, "Permission Denied", "Từ chối quyền"),
             tr(state, "Power actions require Technician or Developer role.",
                       "Thao tác nguồn yêu cầu quyền Kỹ thuật viên hoặc Nhà phát triển."));
@@ -6115,7 +5538,7 @@ void draw_bulk_action_confirmation_popup(
 
     if (is_file_dist && !file_dist_role_authorized) {
         ImGui::Spacing();
-        ImGui::TextColored(ImVec4{1.0f, 0.4f, 0.4f, 1.0f}, "%s: %s",
+        ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::danger, g_dark_mode), "%s: %s",
             tr(state, "Permission Denied", "Từ chối quyền"),
             tr(state, "File distribution requires Teacher, Technician, or Developer role.",
                       "Phát tệp yêu cầu quyền Giáo viên, Kỹ thuật viên, hoặc Nhà phát triển."));
@@ -6126,8 +5549,7 @@ void draw_bulk_action_confirmation_popup(
     if (!can_execute) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(tr(state, "Confirm & Execute", "Xác nhận thực hiện"),
-                      {scaled(160.0f), scaled(30.0f)})) {
+    if (nstu::ui::wrapped_button(tr(state, "Confirm & Execute###ui-confirm-execute", "Xác nhận thực hiện###ui-confirm-execute"))) {
         const auto result = nstu::server::execute_bulk_action(
             control_plane, clients, state.checked_client_ids,
             state.pending_bulk_action,
@@ -6155,9 +5577,8 @@ void draw_bulk_action_confirmation_popup(
         ImGui::EndDisabled();
     }
 
-    ImGui::SameLine();
-    if (ImGui::Button(tr(state, "Cancel", "Hủy bỏ"),
-                      {scaled(100.0f), scaled(30.0f)})) {
+    same_line_if_fits(tr(state, "Cancel", "Hủy bỏ"));
+    if (nstu::ui::wrapped_button(tr(state, "Cancel###ui-cancel", "Hủy bỏ###ui-cancel"))) {
         state.bulk_confirmation_open = false;
         ImGui::CloseCurrentPopup();
     }
@@ -6170,7 +5591,7 @@ void draw_technician_fleet_health(
     DashboardState& state,
     nstu::server::ServerControlPlane& control_plane) {
     if (is_action_permitted(state.current_role, OperatorAction::manage_software_updates)) {
-        if (ImGui::Button(tr(state, "Software Updates...", "Cập nhật phần mềm..."))) {
+        if (nstu::ui::wrapped_button(tr(state, "Software Updates...###ui-software-updates", "Cập nhật phần mềm...###ui-software-updates"))) {
             state.software_updates_modal_open = true;
         }
         ImGui::Spacing();
@@ -6211,10 +5632,12 @@ void draw_technician_fleet_health(
     }
 
     const float card_gap = ImGui::GetStyle().ItemSpacing.x;
-    const float card_width = (ImGui::GetContentRegionAvail().x - card_gap * 3.0f) / 4.0f;
+    const float card_width = std::min(ImGui::GetContentRegionAvail().x,
+        std::max(scaled(nstu::ui::geometry::card_min_width),
+            (ImGui::GetContentRegionAvail().x - card_gap * 3.0f) / 4.0f));
 
     char total_buf[32]{};
-    sprintf_s(total_buf, "%zu (%zu online)", clients.size(), online_count);
+    sprintf_s(total_buf, tr(state, "%zu (%zu online)", "%zu (%zu trực tuyến)"), clients.size(), online_count);
     draw_telemetry_card(tr(state, "Fleet Inventory", "Tổng số máy"), total_buf, card_width);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s: %zu\n%s: %zu",
@@ -6222,17 +5645,17 @@ void draw_technician_fleet_health(
             tr(state, "Agent Active", "Agent hoạt động"), agent_active_count);
     }
 
-    ImGui::SameLine();
+    same_line_if_fits(card_width);
     char uwf_buf[32]{};
     sprintf_s(uwf_buf, "%zu / %zu", uwf_proven_count, clients.size());
     draw_telemetry_card(tr(state, "Reboot-to-Restore Active", "Đã bật khôi phục reboot"), uwf_buf, card_width);
 
-    ImGui::SameLine();
+    same_line_if_fits(card_width);
     char pending_buf[64]{};
-    sprintf_s(pending_buf, "%zu pending / %zu unsupported", uwf_awaiting_count, uwf_unsupported_count);
+    sprintf_s(pending_buf, tr(state, "%zu pending / %zu unsupported", "%zu chờ / %zu không hỗ trợ"), uwf_awaiting_count, uwf_unsupported_count);
     draw_telemetry_card(tr(state, "Pending / Unsupported", "Chờ khởi động / Không hỗ trợ"), pending_buf, card_width);
 
-    ImGui::SameLine();
+    same_line_if_fits(card_width);
     char avg_lat_buf[32]{};
     if (latency_samples > 0) {
         sprintf_s(avg_lat_buf, "%u ms", total_latency / static_cast<std::uint32_t>(latency_samples));
@@ -6243,8 +5666,7 @@ void draw_technician_fleet_health(
 
     ImGui::Spacing();
     if (is_action_permitted(state.current_role, OperatorAction::view_fleet_health)) {
-        if (ImGui::Button(tr(state, "Export Support Bundle...", "Xuất gói hỗ trợ..."),
-                          {scaled(180.0f), scaled(26.0f)})) {
+        if (nstu::ui::wrapped_button(tr(state, "Export Support Bundle...###ui-export-support-bundle", "Xuất gói hỗ trợ...###ui-export-support-bundle"))) {
             const auto now_time = std::chrono::steady_clock::now();
             std::size_t stale_count = 0;
             for (const auto& client : clients) {
@@ -6283,9 +5705,8 @@ void draw_technician_fleet_health(
             state.support_bundle_consented = false;
             state.support_bundle_modal_open = true;
         }
-        ImGui::SameLine();
-        if (ImGui::Button(tr(state, "Room Profile...", "Hồ sơ phòng..."),
-                          {scaled(140.0f), scaled(26.0f)})) {
+        same_line_if_fits(tr(state, "Room Profile...", "Hồ sơ phòng..."));
+        if (nstu::ui::wrapped_button(tr(state, "Room Profile...###ui-room-profile", "Hồ sơ phòng...###ui-room-profile"))) {
             nstu::fleet::RoomProfile profile;
             profile.room_name = (state.room_name_input.data()[0] != '\0')
                 ? state.room_name_input.data()
@@ -6331,24 +5752,27 @@ void draw_technician_fleet_health(
     const bool can_configure_uwf = is_action_permitted(state.current_role, OperatorAction::configure_uwf);
     const ImGuiTableFlags table_flags =
         ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
-        ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+        ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_SizingFixedFit;
 
     std::uint64_t target_uwf_arm_client_id = 0;
     const auto now = std::chrono::steady_clock::now();
     const bool is_vietnamese = (state.language == Language::vietnamese);
 
-    if (ImGui::BeginTable("fleet-health-table", 9, table_flags, {0, ImGui::GetContentRegionAvail().y - scaled(10.0f)})) {
-        ImGui::TableSetupColumn(tr(state, "Computer", "Máy tính"), ImGuiTableColumnFlags_WidthStretch, 1.2f);
-        ImGui::TableSetupColumn(tr(state, "Address", "Địa chỉ"), ImGuiTableColumnFlags_WidthFixed, scaled(110.0f));
-        ImGui::TableSetupColumn(tr(state, "Status", "Trạng thái"), ImGuiTableColumnFlags_WidthFixed, scaled(85.0f));
-        ImGui::TableSetupColumn(tr(state, "Last Seen", "Lần cuối"), ImGuiTableColumnFlags_WidthFixed, scaled(110.0f));
-        ImGui::TableSetupColumn(tr(state, "Latency", "Độ trễ"), ImGuiTableColumnFlags_WidthFixed, scaled(65.0f));
-        ImGui::TableSetupColumn(tr(state, "Loss", "Mất gói"), ImGuiTableColumnFlags_WidthFixed, scaled(60.0f));
-        ImGui::TableSetupColumn(tr(state, "Activity", "Hoạt động"), ImGuiTableColumnFlags_WidthFixed, scaled(125.0f));
-        ImGui::TableSetupColumn(tr(state, "Reboot-to-Restore", "Khôi phục reboot"), ImGuiTableColumnFlags_WidthStretch, 1.5f);
-        ImGui::TableSetupColumn(tr(state, "Action", "Thao tác"), ImGuiTableColumnFlags_WidthFixed, scaled(90.0f));
+    if (ImGui::BeginTable("fleet-health-table", 9, table_flags,
+            {0, std::max(ImGui::GetFrameHeight() * 3.0f, ImGui::GetContentRegionAvail().y - scaled(10.0f))})) {
+        const std::array<const char*, 9> headers{tr(state, "Computer###ui-computer", "Máy tính###ui-computer"),
+            tr(state, "Address###ui-address", "Địa chỉ###ui-address"), tr(state, "Status###ui-status", "Trạng thái###ui-status"),
+            tr(state, "Last Seen###ui-last-seen", "Lần cuối###ui-last-seen"), tr(state, "Latency###ui-latency", "Độ trễ###ui-latency"),
+            tr(state, "Loss###ui-loss", "Mất gói###ui-loss"), tr(state, "Activity###ui-activity", "Hoạt động###ui-activity"),
+            tr(state, "Reboot-to-Restore###ui-reboot-to-restore", "Khôi phục reboot###ui-reboot-to-restore"), tr(state, "Action###ui-action", "Thao tác###ui-action")};
+        constexpr std::array<float, 9> widths{200.0f, 110.0f, 85.0f, 110.0f, 65.0f, 60.0f, 125.0f, 260.0f, 90.0f};
+        for (std::size_t column = 0; column < headers.size(); ++column)
+            ImGui::TableSetupColumn(headers[column], ImGuiTableColumnFlags_WidthFixed,
+                std::max(scaled(widths[column]) * nstu::ui::reading::zoom(g_reading_preset),
+                    ImGui::CalcTextSize(headers[column], nullptr, true).x + ImGui::GetStyle().CellPadding.x * 2.0f));
         ImGui::TableHeadersRow();
 
+        ImGui::PushTextWrapPos(0.0f);
         for (const auto& client : clients) {
             ImGui::TableNextRow();
             push_client_id(client.id);
@@ -6373,7 +5797,7 @@ void draw_technician_fleet_health(
             ImGui::TextDisabled("%s", client.address.c_str());
             if (ImGui::IsItemHovered()) {
                 const char* delivery_str = (client.delivery == nstu::net::VideoDeliveryMode::multicast)
-                    ? "Multicast" : "Unicast";
+                    ? tr(state, "Multicast", "Đa hướng") : tr(state, "Unicast", "Đơn hướng");
                 const char* mac_str = client.mac_address.empty()
                     ? tr(state, "Unknown", "Chưa rõ")
                     : client.mac_address.c_str();
@@ -6405,11 +5829,11 @@ void draw_technician_fleet_health(
             ImGui::TableSetColumnIndex(2);
             const bool is_online = (client.status != nstu::server::ClientStatus::offline);
             ImGui::TextColored(
-                is_online ? ImVec4{0.40f, 0.85f, 0.53f, 1.0f} : ImVec4{0.70f, 0.70f, 0.70f, 1.0f},
-                "%s", nstu::server::to_string(client.status));
+                is_online ? nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode) : nstu::ui::interim_color(nstu::ui::ColorRole::offline, g_dark_mode),
+                "%s", client_status_label(client.status, state));
             if (is_online && !client.agent_connected) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4{0.96f, 0.50f, 0.20f, 1.0f}, "[%s]",
+                same_line_if_fits(tr(state, "[No Agent]", "[Thiếu Agent]"));
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::warning, g_dark_mode), "[%s]",
                                    tr(state, "No Agent", "Thiếu Agent"));
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("%s", tr(state,
@@ -6426,9 +5850,9 @@ void draw_technician_fleet_health(
             if (!is_online) {
                 ImGui::TextDisabled("%s", age_str.c_str());
             } else if (is_stale) {
-                ImGui::TextColored(ImVec4{0.96f, 0.76f, 0.34f, 1.0f}, "%s", age_str.c_str());
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4{0.96f, 0.50f, 0.20f, 1.0f}, "[%s]",
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::warning, g_dark_mode), "%s", age_str.c_str());
+                same_line_if_fits(tr(state, "[Stale]", "[Cũ]"));
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::warning, g_dark_mode), "[%s]",
                                    tr(state, "Stale", "Cũ"));
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("%s", tr(state,
@@ -6461,10 +5885,10 @@ void draw_technician_fleet_health(
                 ImGui::TextDisabled("-");
             } else if (client.streaming) {
                 if (client.frames_per_second > 0) {
-                    ImGui::TextColored(ImVec4{0.40f, 0.85f, 0.53f, 1.0f}, "%s (~%u fps)",
+                    ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode), "%s (~%u fps)",
                         tr(state, "Streaming", "Phát luồng"), client.frames_per_second);
                 } else {
-                    ImGui::TextColored(ImVec4{0.40f, 0.85f, 0.53f, 1.0f}, "%s (~15fps)",
+                    ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode), "%s (~15fps)",
                         tr(state, "Streaming", "Phát luồng"));
                 }
             } else if (client.snapshotting) {
@@ -6477,7 +5901,7 @@ void draw_technician_fleet_health(
                     ImGui::TextUnformatted(tr(state, "Capturing", "Chụp hình"));
                 }
             } else if (client.viewing_broadcast) {
-                ImGui::TextColored(ImVec4{0.35f, 0.75f, 1.0f, 1.0f}, "%s",
+                ImGui::TextColored(nstu::ui::interim_color(nstu::ui::ColorRole::info, g_dark_mode), "%s",
                     tr(state, "Viewing Screen", "Xem màn hình"));
             } else {
                 ImGui::TextDisabled("%s", tr(state, "Idle", "Chờ"));
@@ -6487,13 +5911,13 @@ void draw_technician_fleet_health(
             ImGui::TableSetColumnIndex(7);
             const bool proven = client.uwf.proves_current_protection();
             const ImVec4 badge_color = proven
-                ? ImVec4{0.40f, 0.85f, 0.53f, 1.0f}
+                ? nstu::ui::interim_color(nstu::ui::ColorRole::success, g_dark_mode)
                 : (client.uwf.phase == nstu::control::UwfFleetPhase::awaiting_restart
-                       ? ImVec4{0.96f, 0.76f, 0.34f, 1.0f}
+                       ? nstu::ui::interim_color(nstu::ui::ColorRole::warning, g_dark_mode)
                        : (client.uwf.phase == nstu::control::UwfFleetPhase::unsupported
-                              ? ImVec4{0.80f, 0.40f, 0.40f, 1.0f}
-                              : ImVec4{0.65f, 0.65f, 0.65f, 1.0f}));
-            ImGui::TextColored(badge_color, "%s", nstu::server::to_string(client.uwf.phase));
+                              ? nstu::ui::interim_color(nstu::ui::ColorRole::danger, g_dark_mode)
+                              : nstu::ui::interim_color(nstu::ui::ColorRole::offline, g_dark_mode)));
+            ImGui::TextColored(badge_color, "%s", uwf_phase_label(client.uwf.phase, state));
             if (!client.uwf.detail.empty() && ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", client.uwf.detail.c_str());
             }
@@ -6504,7 +5928,7 @@ void draw_technician_fleet_health(
                 client.uwf.reported && client.uwf.phase == nstu::control::UwfFleetPhase::unsupported;
             const bool can_enable = can_configure_uwf && !proven && !uwf_unsupported && is_online;
             ImGui::BeginDisabled(!can_enable);
-            if (ImGui::Button(tr(state, "Arm UWF", "Bật UWF"), {scaled(80.0f), 0})) {
+            if (nstu::ui::wrapped_button(tr(state, "Arm UWF###ui-arm-uwf", "Bật UWF###ui-arm-uwf"), {scaled(80.0f), 0})) {
                 target_uwf_arm_client_id = client.id;
             }
             ImGui::EndDisabled();
@@ -6518,6 +5942,7 @@ void draw_technician_fleet_health(
 
             pop_client_id();
         }
+        ImGui::PopTextWrapPos();
         ImGui::EndTable();
     }
 
@@ -6526,7 +5951,7 @@ void draw_technician_fleet_health(
         state.uwf_checkpoint_acknowledged = false;
         state.uwf_checkpoint_client_id = target_uwf_arm_client_id;
         state.uwf_confirmation_open = true;
-        ImGui::OpenPopup("uwf-confirmation");
+        ImGui::OpenPopup("###uwf-confirmation");
     }
     draw_uwf_confirmation_popup(clients, state, control_plane);
 }
@@ -6575,8 +6000,7 @@ void draw_dashboard_shell(
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {inset, inset});
             ImGui::PushStyleColor(ImGuiCol_ChildBg,
                 nstu::ui::interim_color(nstu::ui::ColorRole::canvas, g_dark_mode));
-            if (ImGui::BeginChild("workspace-content", {0, 0}, ImGuiChildFlags_AlwaysUseWindowPadding,
-                                 ImGuiWindowFlags_NoScrollbar)) {
+            if (ImGui::BeginChild("workspace-content", {0, 0}, ImGuiChildFlags_AlwaysUseWindowPadding)) {
                 if (!compact) draw_workspace_toolbar(clients, state);
                 // Owning renderers keep their established padding and callbacks.
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
@@ -6594,7 +6018,9 @@ void draw_dashboard_shell(
                     state.contests->draw(state.current_role, state.language == Language::vietnamese,
                                          state.dark_mode, g_ui_scale, g_page_title_font, g_sas_font, compact, &g_contest_semantics);
                 } else {
-                    draw_exam_panel(clients, selected_client, state, control_plane);
+                    if (ImGui::BeginChild("##exam-scroll", {0, 0}, false, ImGuiWindowFlags_HorizontalScrollbar))
+                        draw_exam_panel(clients, selected_client, state, control_plane);
+                    ImGui::EndChild();
                 }
                 ImGui::PopStyleVar();
             }
@@ -6645,7 +6071,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
                                 CW_USEDEFAULT, 1280, 820, nullptr, nullptr,
                                 instance, nullptr);
     if (window == nullptr || !create_device(window)) {
-        MessageBoxW(window, diagnostics_text().c_str(), L"NSTU graphics diagnostics",
+        MessageBoxW(window, diagnostics_text(g_diagnostics).c_str(), L"NSTU graphics diagnostics",
                     MB_OK | MB_ICONERROR);
         if (SUCCEEDED(com_result)) CoUninitialize();
         return 1;
@@ -6657,18 +6083,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
     // load_dashboard_fonts below read g_ui_scale. The window is still hidden
     // here: sizing before the first ShowWindow avoids a visible 1280x820 flash
     // and jump on a high-DPI display.
-    g_ui_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(window);
-    if (!(g_ui_scale > 0.0f)) {
-        g_ui_scale = 1.0f;
+    g_native_dpi_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(window);
+    if (!(g_native_dpi_scale > 0.0f)) {
+        g_native_dpi_scale = 1.0f;
     }
+    update_ui_scale();
     // Optional manual override for accessibility / testing, e.g. --ui-scale=1.5.
     if (const auto scale_pos = arguments.find(L"--ui-scale=");
         scale_pos != std::wstring_view::npos) {
         const float override_scale = static_cast<float>(
             wcstod(arguments.data() + scale_pos + 11, nullptr));
         if (override_scale >= 0.75f && override_scale <= 3.0f) {
-            g_ui_scale = override_scale;
-            g_ui_scale_overridden = true;
+            g_manual_zoom = override_scale;
+            update_ui_scale();
         }
     }
     {
@@ -6804,6 +6231,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
         record_diagnostic("error", "Deployment", dashboard.startup_error);
     }
     }
+    g_snapshot_decoder.start();
+    nstu::server_app::BroadcastCaptureWorker broadcast_capture_worker;
     bool running = true;
     while (running) {
         MSG message{};
@@ -6821,7 +6250,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
         if (g_telemetry_error_prompt_requested.load()) {
             show_main_window(window);
         }
-        if (!IsWindowVisible(window)) {
+        if (!IsWindowVisible(window) &&
+            !(g_remote_window_host.window() != nullptr && IsWindowVisible(g_remote_window_host.window()))) {
             Sleep(50);
         }
 
@@ -6948,35 +6378,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
             }
             dashboard.next_auto_monitor_sweep = now + std::chrono::seconds(2);
         }
-        if (dashboard.broadcast_enabled &&
-            now >= dashboard.next_host_snapshot) {
-            nstu::screen::JpegImage jpeg;
-            std::string error;
-            if (nstu::screen::capture_primary_screen_jpeg(
-                    jpeg, 1280, 720, 72,
-                    nstu::control::kMaximumSnapshotJpegBytes, &error)) {
-                const auto captured_at = static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                        .count());
-                nstu::control::SnapshotFrame frame{
-                    .width = jpeg.width,
-                    .height = jpeg.height,
-                    .captured_at_unix_milliseconds = captured_at,
-                    .jpeg = std::move(jpeg.bytes),
-                };
-                if (!control_plane.broadcast_host_snapshot(frame, &error)) {
+        auto completed_broadcast = broadcast_capture_worker.take_result();
+        if (completed_broadcast && dashboard.broadcast_enabled) {
+            auto& result = *completed_broadcast;
+            if (result.ok) {
+                if (!control_plane.broadcast_host_snapshot(result.frame, &result.error)) {
                     record_operation_failure(
-                        "Broadcast", "Teacher snapshot dispatch failed", error);
-                    dashboard.control_status = std::move(error);
+                        "Broadcast", "Teacher snapshot dispatch failed", result.error);
+                    dashboard.control_status = std::move(result.error);
                 }
             } else {
                 record_operation_failure(
-                    "Broadcast", "Teacher snapshot capture failed", error);
-                dashboard.control_status = std::move(error);
+                    "Broadcast", "Teacher snapshot capture failed", result.error);
+                dashboard.control_status = std::move(result.error);
             }
-            dashboard.next_host_snapshot = now + std::chrono::seconds(
-                dashboard.snapshot_interval_seconds);
+        }
+        if (dashboard.broadcast_enabled &&
+            now >= dashboard.next_host_snapshot) {
+            if (broadcast_capture_worker.submit()) {
+                dashboard.next_host_snapshot = now + std::chrono::seconds(
+                    dashboard.snapshot_interval_seconds);
+            }
         }
         if (clients.empty() && dashboard.view != DashboardView::contests) {
             dashboard.view = DashboardView::room_screens;
@@ -7001,9 +6423,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
         using StreamObserver = nstu::ui::FocusStreamObserver;
         auto stream_owner = StreamObserver::Owner::none;
         auto stream_outcome = StreamObserver::RequestOutcome::none;
-        if (g_remote_window != nullptr && g_remote_target_client != 0) {
+        if (g_remote_window_host.window() != nullptr && g_remote_window_host.target_client_id() != 0) {
             for (const auto& streamed : clients) {
-                if (streamed.id == g_remote_target_client &&
+                if (streamed.id == g_remote_window_host.target_client_id() &&
                     streamed.status !=
                         nstu::server::ClientStatus::offline) {
                     desired_stream_id = streamed.id;
@@ -7162,6 +6584,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
                     hresult_text(present_result) + "; device reason " +
                     hresult_text(removal_reason));
                 if (is_device_loss_hresult(present_result)) {
+                    g_remote_window_host.reset_graphics_resources();
                     if (!g_graphics_device_lost) {
                         g_graphics_device_lost = true;
                         invalidate_snapshot_textures();
@@ -7181,12 +6604,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
                         "Viewer process running; media and input readiness are unconfirmed.",
                         "Tiến trình xem đang chạy; chưa xác nhận hình ảnh và sẵn sàng nhận thao tác.");
                 } else if (ev.state == nstu::server::RemoteSessionState::failed) {
+                    (void)control_plane.stop_remote_control(ev.client_id, nullptr);
+                    g_remote_session_stop_dispatched = false;
                     dashboard.control_status = tr(dashboard,
                         "Remote session failed: ", "Điều khiển từ xa thất bại: ") +
                         ev.bounded_diagnostic;
                     control_plane.record_remote_session_audit(
                         ev.client_id, "remote_session_stop", "failed", ev.bounded_diagnostic);
                 } else if (ev.state == nstu::server::RemoteSessionState::exited) {
+                    (void)control_plane.stop_remote_control(ev.client_id, nullptr);
+                    g_remote_session_stop_dispatched = false;
                     dashboard.control_status = tr(dashboard,
                         "Remote session closed.", "Đã đóng phiên điều khiển từ xa.");
                     control_plane.record_remote_session_audit(
@@ -7196,11 +6623,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
             }
 
             const auto snap = g_remote_session->snapshot();
-            if (snap.state == nstu::server::RemoteSessionState::running ||
+            if (!g_remote_session_stop_dispatched &&
+                (snap.state == nstu::server::RemoteSessionState::running ||
                 snap.state == nstu::server::RemoteSessionState::preflighting ||
-                snap.state == nstu::server::RemoteSessionState::launching) {
+                snap.state == nstu::server::RemoteSessionState::launching)) {
                 if (control_plane.exam_active(snap.client_id)) {
                     g_remote_session->stop(nstu::server::RemoteSessionStopReason::exam_started);
+                    g_remote_session_stop_dispatched = true;
                     dashboard.control_status = tr(
                         dashboard, "Remote session stopped: exam started.",
                         "Phiên điều khiển từ xa đã dừng: bắt đầu bài thi.");
@@ -7217,6 +6646,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
                     }
                     if (!client_online) {
                         g_remote_session->stop(nstu::server::RemoteSessionStopReason::client_offline);
+                        g_remote_session_stop_dispatched = true;
                         dashboard.control_status = tr(
                             dashboard, "Remote session stopped: client offline.",
                             "Phiên điều khiển từ xa đã dừng: máy học sinh ngoại tuyến.");
@@ -7230,31 +6660,44 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
         // Independent remote-control window: process a pending close (posted by
         // its WM_CLOSE) and otherwise blit the controlled client's latest frame
         // through the shared device's second swap chain.
-        if (g_remote_close_pending.load()) {
-            close_remote_window(control_plane);
-        } else if (g_remote_window != nullptr) {
+        if (g_remote_window_host.device_lost_observed()) {
+            g_graphics_device_lost = true;
+            invalidate_snapshot_textures();
+            g_remote_window_host.close(control_plane);
+        } else if (g_remote_window_host.close_pending()) {
+            g_remote_window_host.close(control_plane);
+        } else if (g_remote_window_host.window() != nullptr) {
             const nstu::server::ClientRecord* remote_client = nullptr;
             for (const auto& candidate : clients) {
-                if (candidate.id == g_remote_target_client) {
+                if (candidate.id == g_remote_window_host.target_client_id()) {
                     remote_client = &candidate;
                     break;
                 }
             }
-            if (remote_client == nullptr ||
+            if (control_plane.exam_active(g_remote_window_host.target_client_id()) ||
+                remote_client == nullptr ||
                 remote_client->status ==
                     nstu::server::ClientStatus::offline) {
-                close_remote_window(control_plane);
+                g_remote_window_host.close(control_plane);
             } else {
                 SnapshotTexture* remote_texture =
                     snapshot_texture(*remote_client);
-                render_remote_window(
+                const HRESULT remote_present = g_remote_window_host.render(
                     remote_texture ? remote_texture->view.Get() : nullptr,
                     remote_texture ? remote_texture->width : 0u,
-                    remote_texture ? remote_texture->height : 0u);
+                    remote_texture ? remote_texture->height : 0u, g_graphics_device_lost);
+                if (is_device_loss_hresult(remote_present) ||
+                    g_remote_window_host.device_lost_observed()) {
+                    g_remote_window_host.close(control_plane);
+                    g_graphics_device_lost = true;
+                    invalidate_snapshot_textures();
+                }
             }
         }
     }
 
+    g_snapshot_decoder.stop();
+    broadcast_capture_worker.stop();
     if (g_settings_bridge) {
         (void)g_settings_bridge->detach();
         const HRESULT disconnected = g_settings_bridge->disconnect_retired();
@@ -7265,16 +6708,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
     g_contest_semantics.standings_identity.reset();
     g_contest_semantics.prune_peers({});
     if (g_remote_session) {
+        const auto snap = g_remote_session->snapshot();
         g_remote_session->stop(nstu::server::RemoteSessionStopReason::teacher_shutdown);
+        if (snap.state == nstu::server::RemoteSessionState::preflighting ||
+            snap.state == nstu::server::RemoteSessionState::launching ||
+            snap.state == nstu::server::RemoteSessionState::running ||
+            snap.state == nstu::server::RemoteSessionState::stopping) {
+            if (snap.client_id != 0)
+                (void)control_plane.stop_remote_control(snap.client_id, nullptr);
+        }
         g_remote_session.reset();
     }
-    close_remote_window(control_plane);
+    g_remote_window_host.close(control_plane);
     if (dashboard.stream_requests.client_id() != 0) {
         (void)control_plane.set_streaming(dashboard.stream_requests.client_id(), false,
                                           0, nullptr);
     }
     dashboard.exam_action.wait();
     dashboard.contests->shutdown();
+    g_snapshot_decoder.join();
+    broadcast_capture_worker.join();
+    g_snapshot_decoder.clear();
     control_plane.stop();
     Shell_NotifyIconW(NIM_DELETE, &g_tray_icon);
     g_snapshot_textures.clear();

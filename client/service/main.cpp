@@ -3,6 +3,7 @@
 #include "nstu/client_config.hpp"
 #include "nstu/client_control.hpp"
 #include "nstu/client_freeze.hpp"
+#include "nstu/service_policies.hpp"
 #include "nstu/client_pairing.hpp"
 #include "nstu/service_pairing_confirmation.hpp"
 #include "nstu/client_uwf_request.hpp"
@@ -20,6 +21,7 @@
 #include "nstu/exam_telemetry_stop_reporting.hpp"
 #include "nstu/exam_telemetry_disconnect_reporting.hpp"
 #include "nstu/exam_telemetry_shutdown_close_reporting.hpp"
+#include "nstu/remote_input_guard.hpp"
 #include "nstu/detail/exam_telemetry_result_reporting.hpp"
 #include "nstu/session.hpp"
 #include "nstu/service_install.hpp"
@@ -72,6 +74,7 @@ std::mutex g_agent_path_mutex;
 std::mutex g_agent_queue_mutex;
 std::deque<nstu::client::AgentMessage> g_agent_queue;
 std::mutex g_outbound_queue_mutex;
+HANDLE g_outbound_wake_event = nullptr;
 std::deque<nstu::client::ClientOutboundCommand> g_outbound_queue;
 // Client-side NSTU activity audit. The spool is internally synchronised; the
 // upload cadence timer is only touched on the single control-session thread.
@@ -117,6 +120,9 @@ std::mutex g_exam_outbox_state_mutex;
 bool g_exam_outbox_ready = false;
 std::atomic_bool g_stop_requested = false;
 std::atomic_bool g_agent_connected = false;
+std::atomic<std::uint32_t> g_validated_agent_session{0};
+std::atomic_bool g_workstation_locked{false};
+std::atomic_bool g_session_rebind_requested{false};
 // Whether this machine currently holds a live authenticated session to the
 // teacher server. Only the control-session loop writes it; the agent handshake
 // reads it to seed a freshly-connected agent, and the agent gates its chat
@@ -150,6 +156,8 @@ nstu::client::ExamLockdownController g_exam_lockdown_controller(
     [](std::string* error) {
         return g_wfp_allowlist.clear(error);
     });
+std::atomic_bool g_exam_arming = false;
+nstu::client::ExamArmLifecycleGate g_exam_arm_lifecycle_gate;
 
 void emit_audit(nstu::audit::Category category, nstu::audit::Severity severity,
                 std::string component, std::string action, std::string result,
@@ -170,10 +178,17 @@ std::atomic_bool g_agent_locked = false;
 std::atomic_bool g_agent_streaming = false;
 std::atomic<std::uint8_t> g_agent_stream_fps = 0;
 std::atomic_bool g_agent_snapshotting = false;
+std::atomic<std::uint64_t> g_dropped_snapshot_frames{0};
 std::atomic<std::uint16_t> g_agent_snapshot_interval_seconds = 0;
 std::atomic_bool g_agent_viewing_broadcast = false;
 std::atomic_bool g_desired_locked = false;
+nstu::client::DisconnectLockGraceTracker g_lock_grace_tracker;
+// Expiry and a concurrent teacher lock must update both desired-state copies together.
+// Lock order: desired lock -> agent queue; the pipe writer releases the queue before IPC.
+std::recursive_mutex g_desired_lock_mutex;
+std::atomic_bool g_emergency_exam_stop_requested = false;
 std::mutex g_agent_launch_mutex;
+nstu::client::AgentIncarnationRegistry g_agent_incarnations(0);
 std::chrono::steady_clock::time_point g_next_agent_launch{};
 // Pairing state. Only the control loop runs an attempt, but the answer
 // to the selection menu arrives on the pipe thread, so the handoff is
@@ -383,31 +398,42 @@ void clear_agent_queue() {
     g_agent_queue.clear();
 }
 
+void disarm_exam_controllers() {
+    g_exam_arm_lifecycle_gate.teardown([] {
+        g_app_suppression_executor.disarm();
+        g_exam_lockdown_controller.disarm();
+        g_exam_arming = false;
+    });
+}
+
 void queue_exam_stop() {
-    {
-        std::scoped_lock lock(g_programming_policy_mutex);
-        g_programming_stopped = true;
-        g_programming_policy_ready = false;
-        g_programming_policy_changed.notify_all();
-    }
-    {
-        std::scoped_lock lock(g_agent_queue_mutex);
-        // A stop is a terminal boundary for the current authenticated session.
-        // Remove stale start/stop commands so a reconnect cannot resurrect an old
-        // exam before the fail-closed stop is delivered.
-        std::erase_if(g_agent_queue, [](const auto& message) {
-            return message.type == nstu::client::AgentMessageType::exam_start ||
-                   message.type == nstu::client::AgentMessageType::exam_begin ||
-                   message.type == nstu::client::AgentMessageType::exam_stop;
-        });
-        if (g_agent_queue.size() >= kMaximumQueuedAgentMessages) {
-            g_agent_queue.pop_front();
+    g_exam_arm_lifecycle_gate.teardown([] {
+        {
+            std::scoped_lock lock(g_programming_policy_mutex);
+            g_programming_stopped = true;
+            g_programming_policy_ready = false;
+            g_programming_policy_changed.notify_all();
         }
-        g_agent_queue.push_back(
-            {nstu::client::AgentMessageType::exam_stop, {}});
-    }
-    g_exam_lockdown_controller.disarm();
-    g_app_suppression_executor.disarm();
+        {
+            std::scoped_lock lock(g_agent_queue_mutex);
+            // A stop is a terminal boundary for the current authenticated session.
+            // Remove stale start/stop commands so a reconnect cannot resurrect an old
+            // exam before the fail-closed stop is delivered.
+            std::erase_if(g_agent_queue, [](const auto& message) {
+                return message.type == nstu::client::AgentMessageType::exam_start ||
+                       message.type == nstu::client::AgentMessageType::exam_begin ||
+                       message.type == nstu::client::AgentMessageType::exam_stop;
+            });
+            if (g_agent_queue.size() >= kMaximumQueuedAgentMessages) {
+                g_agent_queue.pop_front();
+            }
+            g_agent_queue.push_back(
+                {nstu::client::AgentMessageType::exam_stop, {}});
+        }
+        g_exam_lockdown_controller.disarm();
+        g_exam_arming = false;
+        g_app_suppression_executor.disarm();
+    });
 }
 
 void clear_exam_ingress() {
@@ -438,7 +464,7 @@ void set_configured_client_id(const nstu::security::ClientId& client_id) {
         clear_outbound_queue();
         clear_exam_ingress();
         clear_agent_queue();
-        g_exam_lockdown_controller.disarm();
+        disarm_exam_controllers();
     }
 }
 
@@ -461,7 +487,7 @@ void clear_configured_client_id() {
         clear_outbound_queue();
         clear_exam_ingress();
         clear_agent_queue();
-        g_exam_lockdown_controller.disarm();
+        disarm_exam_controllers();
     }
 }
 
@@ -511,6 +537,7 @@ bool queue_exam_event_payload(std::span<const std::byte> payload) {
         std::scoped_lock lock(g_exam_outbox_state_mutex);
         if (g_exam_outbox_ready && client_id &&
             g_exam_outbox.enqueue(*event, &outbox_error)) {
+            if (g_outbound_wake_event != nullptr) SetEvent(g_outbound_wake_event);
             return true;
         }
     }
@@ -523,6 +550,7 @@ bool queue_exam_event_payload(std::span<const std::byte> payload) {
         }
         g_exam_ingress_queue.push_back(*event);
     }
+    if (g_outbound_wake_event != nullptr) SetEvent(g_outbound_wake_event);
     if (!outbox_error.empty()) {
         OutputDebugStringA(("NSTU exam event queued for retry: " + outbox_error +
                             "\n").c_str());
@@ -700,6 +728,7 @@ void queue_outbound_message(nstu::protocol::CommandType type,
         g_outbound_queue.erase(replaceable);
     }
     g_outbound_queue.push_back({type, std::move(payload)});
+    if (g_outbound_wake_event != nullptr) SetEvent(g_outbound_wake_event);
 }
 
 std::optional<nstu::client::ClientOutboundCommand> pop_outbound_message() {
@@ -910,7 +939,9 @@ std::optional<std::uint16_t> await_pairing_selection(
 }
 
 void set_desired_lock(bool locked) {
+    std::scoped_lock lock(g_desired_lock_mutex);
     g_desired_locked = locked;
+    g_lock_grace_tracker.set_desired_locked(locked);
     queue_agent_message({locked ? nstu::client::AgentMessageType::lock
                                 : nstu::client::AgentMessageType::unlock,
                          {}});
@@ -925,6 +956,7 @@ void wake_pipe_listener() {
 }
 
 void launch_agent();
+nstu::control::ClientStatusReport current_status();
 
 bool same_programming_context(const nstu::exam::StateRequest& left,
                               const nstu::exam::StateRequest& right) {
@@ -946,6 +978,7 @@ bool queue_programming_request(const nstu::exam::programming::Request& request) 
     std::scoped_lock lock(g_outbound_queue_mutex);
     if (g_outbound_queue.size() >= kMaximumQueuedOutboundMessages) return false;
     g_outbound_queue.push_back({nstu::protocol::CommandType::exam_programming_request, std::move(payload)});
+    if (g_outbound_wake_event != nullptr) SetEvent(g_outbound_wake_event);
     return true;
 }
 
@@ -1010,6 +1043,7 @@ void programming_policy_loop(std::stop_token stop) {
 
 void agent_pipe_loop() {
     while (!g_stop_requested.load()) {
+        g_session_rebind_requested = false;
         nstu::client::NamedPipe pipe;
         if (!pipe.create_server(nstu::client::kControlPipeName, nullptr) ||
             !pipe.wait_for_client(nullptr)) {
@@ -1024,8 +1058,20 @@ void agent_pipe_loop() {
             expected_agent_path = g_agent_path;
         }
         std::uint32_t validated_session = 0;
+        nstu::client::PipeProcessIncarnation incarnation;
+        bool authorized = false;
         if (!pipe.validate_client_process(expected_agent_path.wstring(),
-                                          &validated_session, nullptr)) {
+                                          &validated_session, nullptr, &incarnation)) {
+            if (!g_stop_requested.load()) {
+                Sleep(250);
+            }
+            continue;
+        }
+        {
+            std::scoped_lock launch_lock(g_agent_launch_mutex);
+            authorized = g_agent_incarnations.is_authorized(incarnation);
+        }
+        if (!authorized) {
             // The pipe DACL permits the interactive user to connect, but only
             // the installed agent may occupy the service channel. Closing an
             // untrusted client here also lets the watchdog accept the real
@@ -1035,6 +1081,7 @@ void agent_pipe_loop() {
             }
             continue;
         }
+        g_validated_agent_session = validated_session;
         const auto pairing_peer = g_pairing_confirmation.connect_agent(validated_session);
         {
             std::scoped_lock lock(g_agent_queue_mutex);
@@ -1065,10 +1112,10 @@ void agent_pipe_loop() {
             g_next_agent_launch = std::chrono::steady_clock::now() +
                                   std::chrono::milliseconds(500);
         }
-        queue_agent_message({g_desired_locked.load()
-                                 ? nstu::client::AgentMessageType::lock
-                                 : nstu::client::AgentMessageType::unlock,
-                             {}});
+        nstu::client::replay_desired_lock(g_desired_lock_mutex, g_desired_locked, [](bool locked) {
+            queue_agent_message({locked ? nstu::client::AgentMessageType::lock
+                                        : nstu::client::AgentMessageType::unlock, {}});
+        });
         queue_agent_message(
             {nstu::client::AgentMessageType::managed_state,
              nstu::control::encode_freeze_state(g_frozen.load())});
@@ -1083,6 +1130,13 @@ void agent_pipe_loop() {
         queue_agent_message(
             {nstu::client::AgentMessageType::status_request, {}});
         while (!g_stop_requested.load()) {
+            const DWORD active_console = WTSGetActiveConsoleSessionId();
+            if (g_session_rebind_requested.exchange(false) ||
+                (active_console != 0xFFFFFFFF && active_console != 0 &&
+                 active_console != validated_session)) {
+                break;
+            }
+            bool did_work = false;
             std::deque<nstu::client::AgentMessage> pending;
             {
                 std::scoped_lock lock(g_agent_queue_mutex);
@@ -1101,6 +1155,7 @@ void agent_pipe_loop() {
                     write_failed = true;
                     break;
                 }
+                did_work = true;
             }
             if (write_failed) {
                 nstu::client::discard_pairing_confirmation_messages(pending);
@@ -1115,16 +1170,24 @@ void agent_pipe_loop() {
                 }
                 break;
             }
-            std::uint32_t available = 0;
-            if (!pipe.available_bytes(available, nullptr)) {
-                break;
-            }
-            if (available != 0) {
+            bool read_failed = false;
+            for (int received = 0; received < 32 && !g_stop_requested.load();
+                 ++received) {
+                std::uint32_t available = 0;
+                if (!pipe.available_bytes(available, nullptr)) {
+                    read_failed = true;
+                    break;
+                }
+                if (available == 0) {
+                    break;
+                }
                 const auto message =
                     nstu::client::receive_agent_message(pipe, nullptr);
                 if (!message) {
+                    read_failed = true;
                     break;
                 }
+                did_work = true;
                 if (message->type ==
                     nstu::client::AgentMessageType::status_report) {
                     const auto status =
@@ -1141,10 +1204,15 @@ void agent_pipe_loop() {
                     }
                 } else if (message->type ==
                            nstu::client::AgentMessageType::snapshot_frame) {
-                    if (nstu::control::decode_snapshot_frame(message->payload)) {
+                    if (message->payload.size() <=
+                            nstu::control::kMaximumSnapshotTransportJpegBytes +
+                                nstu::control::kSnapshotFrameHeaderBytes &&
+                        nstu::control::decode_snapshot_frame(message->payload)) {
                         queue_outbound_message(
                             nstu::protocol::CommandType::snapshot_frame,
                             std::move(message->payload));
+                    } else {
+                        ++g_dropped_snapshot_frames;
                     }
                 } else if (message->type ==
                            nstu::client::AgentMessageType::exam_answer_event) {
@@ -1152,9 +1220,13 @@ void agent_pipe_loop() {
                 } else if (message->type ==
                            nstu::client::AgentMessageType::pairing_confirmation_reply) {
                     std::uint32_t current_session = 0;
-                    if (!pipe.validate_client_process(expected_agent_path.wstring(), &current_session, nullptr) ||
+                    nstu::client::PipeProcessIncarnation current_incarnation;
+                    if (!pipe.validate_client_process(expected_agent_path.wstring(), &current_session, nullptr, &current_incarnation) ||
+                        current_incarnation.pid != incarnation.pid ||
+                        current_incarnation.creation_time_100ns != incarnation.creation_time_100ns ||
                         current_session != pairing_peer.session_id) {
                         g_pairing_confirmation.disconnect_agent(pairing_peer);
+                        read_failed = true;
                         break;
                     }
                     (void)g_pairing_confirmation.receive_reply(pairing_peer, message->payload);
@@ -1203,6 +1275,8 @@ void agent_pipe_loop() {
                         std::string error;
                         if (!g_programming_outbox.enqueue(*request, &error)) {
                             programming_unavailable(*request, "local_outbox_unavailable");
+                        } else if (g_outbound_wake_event != nullptr) {
+                            SetEvent(g_outbound_wake_event);
                         }
                     } else {
                         if (!queue_programming_request(*request)) programming_unavailable(*request, "local_queue_unavailable");
@@ -1266,9 +1340,21 @@ void agent_pipe_loop() {
                     report_telemetry_result(TelemetryOperation::samples, admitted, telemetry_error);
                 }
             }
-            Sleep(25);
+            if (read_failed) {
+                break;
+            }
+            if (!did_work) {
+                Sleep(25);
+            }
         }
         g_agent_connected = false;
+        g_validated_agent_session = 0;
+        g_agent_locked = false;
+        g_agent_streaming = false;
+        g_agent_stream_fps = 0;
+        g_agent_snapshotting = false;
+        g_agent_snapshot_interval_seconds = 0;
+        g_agent_viewing_broadcast = false;
         const auto meta_disconnect = nstu::control::encode_fleet_metadata(
             nstu::control::FleetMetadataMessage{
                 .client_version = NSTU_PROJECT_VERSION,
@@ -1279,6 +1365,8 @@ void agent_pipe_loop() {
                 nstu::protocol::CommandType::fleet_metadata,
                 meta_disconnect);
         }
+        queue_outbound_message(nstu::protocol::CommandType::status_report,
+                               nstu::control::encode_status_report(current_status()));
         g_pairing_confirmation.disconnect_agent(pairing_peer);
         {
             std::scoped_lock lock(g_agent_queue_mutex);
@@ -1333,7 +1421,8 @@ nstu::control::ClientStatusReport current_status() {
     }
     nstu::control::ClientStatusReport status;
     status.hostname = hostname;
-    status.locked = g_agent_locked.load();
+    status.locked = nstu::client::compute_observed_lock_state(
+        g_agent_connected.load(), g_agent_locked.load());
     status.streaming = g_agent_streaming.load();
     status.snapshotting = g_agent_snapshotting.load();
     status.viewing_broadcast = g_agent_viewing_broadcast.load();
@@ -1908,6 +1997,12 @@ void run_exam_arm_worker(
     std::uint64_t token,
     nstu::exam::ExamStartRequest request,
     nstu::security::ClientId configured_client_id) {
+    struct ArmingGuard {
+        std::uint64_t token;
+        ~ArmingGuard() {
+            (void)g_exam_arm_lifecycle_gate.complete(token, [] { g_exam_arming = false; }, [] {});
+        }
+    } arming_guard{token};
     try {
         std::string data_root_error;
         const auto data_root = nstu::deployment::data_root(&data_root_error);
@@ -2030,10 +2125,17 @@ void run_exam_arm_worker(
                        nstu::audit::Severity::warning, "exam_lockdown",
                        "arm", "rejected", arm_error);
         } else {
-            emit_audit(nstu::audit::Category::security,
-                       nstu::audit::Severity::info, "exam_lockdown",
-                       "arm", "success");
-            g_app_suppression_executor.arm();
+            (void)g_exam_arm_lifecycle_gate.complete(token, [] {
+                g_app_suppression_executor.arm();
+                g_exam_arming = false;
+                emit_audit(nstu::audit::Category::security,
+                           nstu::audit::Severity::info, "exam_lockdown", "arm", "success");
+            }, [token] {
+                // A newer attempt owns a different controller epoch and must survive.
+                if (g_exam_lockdown_controller.current_epoch() == token) {
+                    g_exam_lockdown_controller.disarm();
+                }
+            });
         }
     } catch (...) {
         emit_audit(nstu::audit::Category::security,
@@ -2047,46 +2149,23 @@ struct ActiveFileReceiveSession {
     std::uint64_t total_size = 0;
     std::uint64_t bytes_received = 0;
     nstu::security::Sha256Digest expected_sha256{};
-    std::filesystem::path target_path;
-    std::filesystem::path part_path;
-    std::ofstream out_file;
+    std::string filename;
+    nstu::client::StagedHandoutSession staging;
     bool active = false;
 };
 
 std::mutex g_file_receive_mutex;
 ActiveFileReceiveSession g_file_receive_session;
 
-std::filesystem::path get_safe_staging_directory() {
-#if defined(_WIN32)
-    wchar_t public_buf[MAX_PATH] = {0};
-    const DWORD len = GetEnvironmentVariableW(L"PUBLIC", public_buf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        std::filesystem::path p(public_buf);
-        p /= L"Documents";
-        p /= L"NSTU_Received";
-        std::error_code ec;
-        std::filesystem::create_directories(p, ec);
-        if (!ec) {
-            return p;
-        }
+std::filesystem::path get_staging_data_root() {
+    auto root = nstu::deployment::data_root(nullptr);
+    if (root.empty()) {
+        wchar_t local[MAX_PATH]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH) return {};
+        root = std::filesystem::path(local) / L"NSTU";
     }
-    wchar_t local_buf[MAX_PATH] = {0};
-    const DWORD local_len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_buf, MAX_PATH);
-    if (local_len > 0 && local_len < MAX_PATH) {
-        std::filesystem::path p(local_buf);
-        p /= L"NSTU";
-        p /= L"ReceivedFiles";
-        std::error_code ec;
-        std::filesystem::create_directories(p, ec);
-        if (!ec) {
-            return p;
-        }
-    }
-#endif
-    std::error_code ec;
-    auto fallback = std::filesystem::temp_directory_path(ec) / "NSTU_Received";
-    std::filesystem::create_directories(fallback, ec);
-    return fallback;
+    return root;
 }
 
 void send_file_dist_status(std::uint64_t session_id,
@@ -2185,11 +2264,18 @@ void handle_server_command(
             {nstu::client::AgentMessageType::host_broadcast_stop, {}});
         break;
     case nstu::protocol::CommandType::remote_start:
+        if (nstu::client::is_remote_blocked_by_exam(
+                g_exam_arming.load(), g_exam_lockdown_controller.is_armed())) {
+            OutputDebugStringA("NSTU remote_start rejected: exam is active\n");
+            break;
+        }
         queue_agent_message({nstu::client::AgentMessageType::remote_start, {}});
         g_stream_host_supervisor.handle_remote_session_start();
         break;
     case nstu::protocol::CommandType::remote_input:
-        if (nstu::client::decode_remote_input(command.payload)) {
+        if (!nstu::client::is_remote_blocked_by_exam(
+                g_exam_arming.load(), g_exam_lockdown_controller.is_armed()) &&
+            nstu::client::decode_remote_input(command.payload)) {
             queue_agent_message({nstu::client::AgentMessageType::remote_input,
                                  command.payload});
         }
@@ -2200,24 +2286,28 @@ void handle_server_command(
         break;
     case nstu::protocol::CommandType::exam_start: {
         g_stream_host_supervisor.handle_exam_lockdown();
+        queue_agent_message({nstu::client::AgentMessageType::remote_end, {}});
         // The TCP command is authenticated by the client control session.
         // Bind the variable-length request to the identity provisioned for
         // this service before it crosses into the interactive agent.
         const auto request =
             nstu::exam::decode_exam_start_request(command.payload);
         if (request && configured_client_id_matches(request->client_id)) {
-            {
-                std::scoped_lock lock(g_programming_policy_mutex);
-                g_programming_issued_context = nstu::exam::StateRequest{request->package_id, request->package_digest,
-                    request->client_id, request->session_id, request->candidate_id};
-                g_programming_mode.clear();
-                g_programming_stopped = false;
-                g_programming_policy_ready = false;
-                g_programming_policy_changed.notify_all();
-            }
-            queue_agent_message({nstu::client::AgentMessageType::exam_start,
-                                 command.payload});
-            const auto token = g_exam_lockdown_controller.begin_attempt();
+            const auto token = g_exam_arm_lifecycle_gate.begin_attempt([&] {
+                g_exam_arming = true;
+                {
+                    std::scoped_lock lock(g_programming_policy_mutex);
+                    g_programming_issued_context = nstu::exam::StateRequest{request->package_id, request->package_digest,
+                        request->client_id, request->session_id, request->candidate_id};
+                    g_programming_mode.clear();
+                    g_programming_stopped = false;
+                    g_programming_policy_ready = false;
+                    g_programming_policy_changed.notify_all();
+                }
+                queue_agent_message({nstu::client::AgentMessageType::exam_start,
+                                     command.payload});
+                return g_exam_lockdown_controller.begin_attempt();
+            });
             nstu::security::ClientId current_client_id{};
             {
                 std::scoped_lock lock(g_client_identity_mutex);
@@ -2520,37 +2610,15 @@ void handle_server_command(
             break;
         }
 
-        const auto staging_dir = get_safe_staging_directory();
-        const auto target_path = nstu::file_dist::compute_staging_path(staging_dir, msg->filename);
-        if (!target_path) {
+        std::scoped_lock lock(g_file_receive_mutex);
+        g_file_receive_session = {};
+        const auto data_root = get_staging_data_root();
+        std::string staging_error;
+        if (!g_file_receive_session.staging.begin(data_root, msg->filename, &staging_error)) {
             send_file_dist_status(msg->session_id, 0,
                                   nstu::file_dist::FileDistStatus::rejected_unsafe_path);
-            break;
-        }
-
-        std::filesystem::path part_path = *target_path;
-        part_path += ".nstu_part";
-
-        std::scoped_lock lock(g_file_receive_mutex);
-        if (g_file_receive_session.active) {
-            if (g_file_receive_session.out_file.is_open()) {
-                g_file_receive_session.out_file.close();
-            }
-            std::error_code ec;
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
-            g_file_receive_session = {};
-        }
-
-        std::error_code ec;
-        std::filesystem::remove(part_path, ec);
-
-        g_file_receive_session.out_file.open(part_path, std::ios::binary | std::ios::trunc);
-        if (!g_file_receive_session.out_file.is_open()) {
-            send_file_dist_status(msg->session_id, 0,
-                                  nstu::file_dist::FileDistStatus::write_error);
-            emit_audit(nstu::audit::Category::system,
-                       nstu::audit::Severity::error, "file_distribution",
-                       "start", "failed", "failed to open staging part file");
+            emit_audit(nstu::audit::Category::security, nstu::audit::Severity::warning,
+                       "file_distribution", "start", "rejected", staging_error);
             break;
         }
 
@@ -2558,8 +2626,7 @@ void handle_server_command(
         g_file_receive_session.total_size = msg->file_size;
         g_file_receive_session.bytes_received = 0;
         g_file_receive_session.expected_sha256 = msg->sha256;
-        g_file_receive_session.target_path = *target_path;
-        g_file_receive_session.part_path = std::move(part_path);
+        g_file_receive_session.filename = msg->filename;
         g_file_receive_session.active = true;
 
         send_file_dist_status(msg->session_id, 0,
@@ -2582,9 +2649,6 @@ void handle_server_command(
         }
 
         if (g_exam_lockdown_controller.is_armed()) {
-            g_file_receive_session.out_file.close();
-            std::error_code ec;
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
             g_file_receive_session = {};
             send_file_dist_status(msg->session_id, 0,
                                   nstu::file_dist::FileDistStatus::rejected_exam_active);
@@ -2593,28 +2657,17 @@ void handle_server_command(
 
         if (msg->offset != g_file_receive_session.bytes_received ||
             g_file_receive_session.bytes_received + msg->data.size() > g_file_receive_session.total_size) {
-            g_file_receive_session.out_file.close();
-            std::error_code ec;
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
             g_file_receive_session = {};
             send_file_dist_status(msg->session_id, 0,
                                   nstu::file_dist::FileDistStatus::write_error);
             break;
         }
 
-        if (!msg->data.empty()) {
-            g_file_receive_session.out_file.write(
-                reinterpret_cast<const char*>(msg->data.data()),
-                static_cast<std::streamsize>(msg->data.size()));
-            if (!g_file_receive_session.out_file.good()) {
-                g_file_receive_session.out_file.close();
-                std::error_code ec;
-                std::filesystem::remove(g_file_receive_session.part_path, ec);
-                g_file_receive_session = {};
-                send_file_dist_status(msg->session_id, 0,
-                                      nstu::file_dist::FileDistStatus::write_error);
-                break;
-            }
+        if (!g_file_receive_session.staging.write_chunk(std::as_bytes(std::span(msg->data)))) {
+            g_file_receive_session = {};
+            send_file_dist_status(msg->session_id, 0,
+                                  nstu::file_dist::FileDistStatus::write_error);
+            break;
         }
 
         g_file_receive_session.bytes_received += msg->data.size();
@@ -2639,82 +2692,52 @@ void handle_server_command(
         }
 
         if (g_exam_lockdown_controller.is_armed()) {
-            g_file_receive_session.out_file.close();
-            std::error_code ec;
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
             g_file_receive_session = {};
             send_file_dist_status(msg->session_id, 0,
                                   nstu::file_dist::FileDistStatus::rejected_exam_active);
             break;
         }
 
-        g_file_receive_session.out_file.flush();
-        g_file_receive_session.out_file.close();
-
         if (g_file_receive_session.bytes_received != g_file_receive_session.total_size) {
-            std::error_code ec;
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
             const auto session_id = g_file_receive_session.session_id;
             g_file_receive_session = {};
-            send_file_dist_status(session_id, 0,
-                                  nstu::file_dist::FileDistStatus::write_error);
+            send_file_dist_status(session_id, 0, nstu::file_dist::FileDistStatus::write_error);
             break;
         }
-
-        // Verify SHA-256
-        std::error_code ec;
-        std::ifstream ifs(g_file_receive_session.part_path, std::ios::binary);
-        if (!ifs.is_open()) {
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
+        std::string verify_error;
+        if (!g_file_receive_session.staging.verify_sha256(g_file_receive_session.expected_sha256,
+                g_file_receive_session.total_size, &verify_error)) {
             const auto session_id = g_file_receive_session.session_id;
             g_file_receive_session = {};
-            send_file_dist_status(session_id, 0,
-                                  nstu::file_dist::FileDistStatus::write_error);
-            break;
-        }
-
-        std::vector<std::byte> file_buffer(g_file_receive_session.total_size);
-        if (g_file_receive_session.total_size > 0) {
-            ifs.read(reinterpret_cast<char*>(file_buffer.data()),
-                     static_cast<std::streamsize>(file_buffer.size()));
-            if (!ifs.good() && !ifs.eof()) {
-                ifs.close();
-                std::filesystem::remove(g_file_receive_session.part_path, ec);
-                const auto session_id = g_file_receive_session.session_id;
-                g_file_receive_session = {};
-                send_file_dist_status(session_id, 0,
-                                      nstu::file_dist::FileDistStatus::write_error);
-                break;
-            }
-        }
-        ifs.close();
-
-        const auto computed_hash = nstu::security::sha256(file_buffer);
-        if (!computed_hash.has_value() ||
-            !nstu::security::constant_time_equal(*computed_hash, g_file_receive_session.expected_sha256)) {
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
-            const auto session_id = g_file_receive_session.session_id;
-            g_file_receive_session = {};
-            send_file_dist_status(session_id, 0,
-                                  nstu::file_dist::FileDistStatus::hash_mismatch);
+            send_file_dist_status(session_id, 0, nstu::file_dist::FileDistStatus::hash_mismatch);
             emit_audit(nstu::audit::Category::security,
                        nstu::audit::Severity::error, "file_distribution",
-                       "finish", "failed", "file digest mismatch; part deleted");
+                       "finish", "failed", verify_error);
             break;
         }
 
-        // Commit file: rename .nstu_part to target_path
-        std::filesystem::remove(g_file_receive_session.target_path, ec);
-        std::filesystem::rename(g_file_receive_session.part_path, g_file_receive_session.target_path, ec);
-        if (ec) {
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
+        wchar_t public_buf[MAX_PATH]{};
+        const DWORD public_length = GetEnvironmentVariableW(L"PUBLIC", public_buf, MAX_PATH);
+        std::filesystem::path published_path;
+        std::string publish_error;
+        if (public_length == 0 || public_length >= MAX_PATH ||
+            !g_file_receive_session.staging.publish(
+                std::filesystem::path(public_buf), g_file_receive_session.filename,
+                &published_path, &publish_error)) {
             const auto session_id = g_file_receive_session.session_id;
             g_file_receive_session = {};
             send_file_dist_status(session_id, 0,
-                                  nstu::file_dist::FileDistStatus::write_error);
+                                  nstu::file_dist::FileDistStatus::rejected_unsafe_path);
+            emit_audit(nstu::audit::Category::security, nstu::audit::Severity::warning,
+                       "file_distribution", "publish", "rejected",
+                       publish_error.empty() ? "public handout directory unavailable" : publish_error);
             break;
         }
 
+        if (!publish_error.empty()) {
+            emit_audit(nstu::audit::Category::system, nstu::audit::Severity::warning,
+                       "file_distribution", "staging_cleanup", "warning", publish_error);
+        }
         const auto final_session_id = g_file_receive_session.session_id;
         const auto final_size = g_file_receive_session.total_size;
         g_file_receive_session = {};
@@ -2738,11 +2761,6 @@ void handle_server_command(
         std::scoped_lock lock(g_file_receive_mutex);
         if (g_file_receive_session.active &&
             g_file_receive_session.session_id == msg->session_id) {
-            if (g_file_receive_session.out_file.is_open()) {
-                g_file_receive_session.out_file.close();
-            }
-            std::error_code ec;
-            std::filesystem::remove(g_file_receive_session.part_path, ec);
             const auto session_id = g_file_receive_session.session_id;
             g_file_receive_session = {};
             send_file_dist_status(session_id, 0,
@@ -2892,6 +2910,9 @@ bool attempt_pairing(const std::stop_token& stop_token,
                              save_error);
         return false;
     }
+    update_diagnostic_endpoint_cache(nstu::discovery::ServerEndpoint{
+        .address = candidates[chosen].address,
+        .port = candidates[chosen].port});
     queue_pairing_status(nstu::client::PairingOutcome::enrolled, {});
     return true;
 }
@@ -2955,6 +2976,10 @@ void remote_control_loop(std::stop_token stop_token) {
                     // endpoint.
                     // This is also the one point that proves a live teacher
                     // session exists, so tell the agent its chat may open.
+                    {
+                        std::scoped_lock lock(g_desired_lock_mutex);
+                        g_lock_grace_tracker.on_server_online();
+                    }
                     if (!g_server_online.exchange(true)) {
                         queue_agent_message(
                             {nstu::client::AgentMessageType::server_online,
@@ -2992,10 +3017,12 @@ void remote_control_loop(std::stop_token stop_token) {
                 g_server_address = config.server_address;
                 g_server_port = config.server_port;
             }
+            nstu::client::ClientConnectionOptions connection_options;
+            connection_options.outbound_wake_event = g_outbound_wake_event;
             (void)nstu::client::run_client_control_session(
                 config, stop_token, current_status, handle_server_command,
                 pop_outbound_message,
-                &ignored_error, endpoint_observer);
+                &ignored_error, endpoint_observer, connection_options);
             // Commands are only marked in-flight until the authenticated TCP
             // session successfully delivers an acknowledgement. A disconnect
             // must make every unsatisfied event eligible on the next session.
@@ -3008,7 +3035,10 @@ void remote_control_loop(std::stop_token stop_token) {
             const auto disconnect_snapshot =
                 g_exam_telemetry_router.handle_disconnect_with_outcome();
             report_telemetry_disconnect(disconnect_snapshot);
-            set_desired_lock(false);
+            {
+                std::scoped_lock lock(g_desired_lock_mutex);
+                g_lock_grace_tracker.on_server_disconnected();
+            }
             // The authenticated teacher session has ended. Tell the agent so it
             // hides / refuses chat until a teacher is reachable again.
             if (g_server_online.exchange(false)) {
@@ -3019,11 +3049,6 @@ void remote_control_loop(std::stop_token stop_token) {
             {
                 std::scoped_lock lock(g_file_receive_mutex);
                 if (g_file_receive_session.active) {
-                    if (g_file_receive_session.out_file.is_open()) {
-                        g_file_receive_session.out_file.close();
-                    }
-                    std::error_code ec;
-                    std::filesystem::remove(g_file_receive_session.part_path, ec);
                     g_file_receive_session = {};
                 }
             }
@@ -3076,9 +3101,12 @@ void launch_agent() {
         return;
     }
     std::string ignored_error;
+    nstu::client::PipeProcessIncarnation launched_incarnation;
     const bool agent_started = nstu::client::launch_agent_in_active_session(
-        agent_path.wstring(), &ignored_error);
-    if (!agent_started) {
+        agent_path.wstring(), &ignored_error, &launched_incarnation);
+    if (agent_started) {
+        g_agent_incarnations.record_launched(launched_incarnation);
+    } else {
         g_next_agent_launch = now + std::chrono::seconds(5);
     }
 }
@@ -3102,6 +3130,23 @@ void agent_supervisor_loop(std::stop_token stop_token) {
              tick < 20 && !stop_token.stop_requested() &&
              !g_stop_requested.load();
              ++tick) {
+            if (g_emergency_exam_stop_requested.exchange(false, std::memory_order_acquire)) {
+                queue_exam_stop();
+                const auto snapshot = g_exam_telemetry_router.handle_explicit_stop_with_outcome();
+                report_telemetry_stop(snapshot);
+                emit_audit(nstu::audit::Category::exam, nstu::audit::Severity::warning,
+                           "exam_host", "emergency_stop_local", "stopped",
+                           "local administrator invoked --emergency-stop-exam");
+            }
+            {
+                std::scoped_lock lock(g_desired_lock_mutex);
+                if (g_lock_grace_tracker.poll_grace_expired()) {
+                    set_desired_lock(false);
+                    emit_audit(nstu::audit::Category::system, nstu::audit::Severity::info,
+                               "classroom_lock", "disconnect_grace_expired", "unlocked",
+                               "auto-unlocked after 90s teacher disconnect");
+                }
+            }
             Sleep(100);
         }
     }
@@ -3180,7 +3225,11 @@ bool begin_service_stop() {
     return true;
 }
 
-DWORD WINAPI control_handler(DWORD control, DWORD event_type, void*, void*) {
+DWORD WINAPI control_handler(DWORD control, DWORD event_type, void* event_data, void*) {
+    if (control == nstu::client::kEmergencyStopExamControl) {
+        g_emergency_exam_stop_requested.store(true, std::memory_order_release);
+        return NO_ERROR;
+    }
     if (control == SERVICE_CONTROL_STOP && g_stop_event != nullptr) {
         if (!begin_service_stop()) {
             // Refused out loud rather than ignored: whoever asked gets an
@@ -3201,24 +3250,64 @@ DWORD WINAPI control_handler(DWORD control, DWORD event_type, void*, void*) {
         set_desired_lock(true);
     } else if (control == kServiceControlUnlock) {
         set_desired_lock(false);
-    } else if (control == SERVICE_CONTROL_SESSIONCHANGE &&
-               (event_type == WTS_SESSION_LOGON ||
-                event_type == WTS_SESSION_UNLOCK ||
-                event_type == WTS_CONSOLE_CONNECT)) {
-        launch_agent();
+    } else if (control == SERVICE_CONTROL_SESSIONCHANGE) {
+        switch (event_type) {
+        case WTS_SESSION_LOCK:
+            g_workstation_locked = true;
+            break;
+        case WTS_SESSION_UNLOCK:
+            g_workstation_locked = false;
+            launch_agent();
+            break;
+        case WTS_SESSION_LOGOFF: {
+            const auto* session =
+                static_cast<const WTSSESSION_NOTIFICATION*>(event_data);
+            if (session != nullptr &&
+                session->dwSessionId == g_validated_agent_session.load()) {
+                g_workstation_locked = false;
+                g_session_rebind_requested = true;
+            }
+            break;
+        }
+        case WTS_SESSION_LOGON:
+        case WTS_CONSOLE_CONNECT:
+            launch_agent();
+            break;
+        default:
+            break;
+        }
     }
     return NO_ERROR;
 }
 
 void WINAPI service_main(DWORD, wchar_t**) {
+    FILETIME creation{}, exit_time{}, kernel_time{}, user_time{};
+    if (GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel_time,
+                        &user_time)) {
+        g_agent_incarnations = nstu::client::AgentIncarnationRegistry(
+            (static_cast<std::uint64_t>(creation.dwHighDateTime) << 32u) |
+            creation.dwLowDateTime);
+    }
     g_status_handle = RegisterServiceCtrlHandlerExW(kServiceName,
                                                      control_handler, nullptr);
     if (g_status_handle == nullptr) {
         return;
     }
+    if (!nstu::client::allow_limited_process_query_on_current_process()) {
+        report_status(SERVICE_STOPPED, ERROR_ACCESS_DENIED);
+        return;
+    }
     g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (g_stop_event == nullptr) {
         report_status(SERVICE_STOPPED, GetLastError());
+        return;
+    }
+    g_outbound_wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (g_outbound_wake_event == nullptr) {
+        const DWORD error = GetLastError();
+        CloseHandle(g_stop_event);
+        g_stop_event = nullptr;
+        report_status(SERVICE_STOPPED, error);
         return;
     }
     g_frozen = nstu::client::machine_frozen();
@@ -3227,6 +3316,8 @@ void WINAPI service_main(DWORD, wchar_t**) {
         // ever happened, so every fleet report it made would be
         // unverifiable.  Refusing to start is the only answer that keeps the
         // exam gate meaningful.
+        CloseHandle(g_outbound_wake_event);
+        g_outbound_wake_event = nullptr;
         CloseHandle(g_stop_event);
         g_stop_event = nullptr;
         report_status(SERVICE_STOPPED, ERROR_GEN_FAILURE);
@@ -3242,6 +3333,8 @@ void WINAPI service_main(DWORD, wchar_t**) {
     }
     std::string dacl_error;
     if (!nstu::client::harden_service_dacl(kServiceName, &dacl_error)) {
+        CloseHandle(g_outbound_wake_event);
+        g_outbound_wake_event = nullptr;
         CloseHandle(g_stop_event);
         g_stop_event = nullptr;
         report_status(SERVICE_STOPPED, ERROR_ACCESS_DENIED);
@@ -3270,6 +3363,8 @@ void WINAPI service_main(DWORD, wchar_t**) {
                 g_exam_outbox_ready = false;
                 g_exam_outbox_path.clear();
             }
+            CloseHandle(g_outbound_wake_event);
+            g_outbound_wake_event = nullptr;
             CloseHandle(g_stop_event);
             g_stop_event = nullptr;
             report_status(SERVICE_STOPPED, ERROR_OPEN_FAILED);
@@ -3353,8 +3448,9 @@ void WINAPI service_main(DWORD, wchar_t**) {
             g_exam_arm_worker.join();
         }
     }
-    g_exam_lockdown_controller.disarm();
-    g_app_suppression_executor.disarm();
+    disarm_exam_controllers();
+    CloseHandle(g_outbound_wake_event);
+    g_outbound_wake_event = nullptr;
     CloseHandle(g_stop_event);
     g_stop_event = nullptr;
     {
@@ -3405,9 +3501,12 @@ int main(int argc, char** argv) {
         } else if (argument == "--thaw-local") {
             succeeded = nstu::client::thaw_locally(&error);
             success = "nstu-service: managed mode cleared on this computer\n";
+        } else if (argument == "--emergency-stop-exam") {
+            succeeded = nstu::client::emergency_stop_exam_locally(&error);
+            success = "nstu-service: emergency exam stop signaled\n";
         } else {
             std::fputs(
-                "usage: nstu-service [--install|--prepare-update|--uninstall|--thaw-local]\n",
+                "usage: nstu-service [--install|--prepare-update|--uninstall|--thaw-local|--emergency-stop-exam]\n",
                 stderr);
             return 2;
         }

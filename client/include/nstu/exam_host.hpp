@@ -25,6 +25,11 @@ namespace nstu::client {
 
 enum class ExamHostPolicy : std::uint8_t { managed, ordinary_user };
 
+[[nodiscard]] constexpr bool is_local_exam_recovery_chord_allowed(
+    ExamHostPolicy policy, bool dev_unprotected_exam) noexcept {
+    return policy == ExamHostPolicy::ordinary_user || dev_unprotected_exam;
+}
+
 struct ExamHostWindowPolicy {
     DWORD style = WS_POPUP;
     DWORD extended_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;

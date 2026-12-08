@@ -35,6 +35,7 @@ struct ClientConnectionOptions {
     // wins instead. Clamped to at most connect_timeout_ms.
     std::uint32_t direct_connect_timeout_ms = 500;
     discovery::ClientDiscoveryOptions discovery;
+    void* outbound_wake_event = nullptr;
 };
 
 [[nodiscard]] bool run_client_control_session(

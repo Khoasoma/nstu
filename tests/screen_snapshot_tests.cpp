@@ -1,6 +1,9 @@
 #include "nstu/screen_snapshot.hpp"
 
+#include "nstu/auth.hpp"
+#include "nstu/control_channel.hpp"
 #include "nstu/control_messages.hpp"
+#include "nstu/protocol.hpp"
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -11,6 +14,13 @@
 #include <span>
 #include <string>
 #include <vector>
+
+static_assert(nstu::control::kMaximumSnapshotTransportJpegBytes == 65492);
+static_assert(
+    nstu::control::kMaximumSnapshotTransportJpegBytes +
+        nstu::control::kSnapshotFrameHeaderBytes +
+        nstu::control::kAuthenticatedCommandOverheadBytes ==
+    nstu::protocol::kMaxCommandPayload);
 
 namespace {
 
@@ -85,5 +95,100 @@ int main() {
             nstu::control::kMaximumSnapshotWidth + 1),
         nstu::control::kMaximumSnapshotHeight, 52,
         nstu::control::kMaximumSnapshotJpegBytes, &error));
+
+    assert(!nstu::screen::capture_primary_screen_jpeg(
+        capture, 480, 270, 52, 4095, &error));
+
+    if (nstu::screen::capture_primary_screen_jpeg(
+            capture, nstu::control::kMaximumSnapshotWidth,
+            nstu::control::kMaximumSnapshotHeight, 72,
+            nstu::control::kMaximumSnapshotTransportJpegBytes, &error)) {
+        assert(!capture.bytes.empty());
+        assert(capture.bytes.size() <=
+               nstu::control::kMaximumSnapshotTransportJpegBytes);
+        nstu::screen::BgraImage live_decoded;
+        assert(nstu::screen::decode_jpeg(capture, live_decoded, &error));
+    }
+
+    // Exact maximum snapshot payload that fits inside an authenticated control
+    // command frame (65,492 B JPEG + 20 B snapshot header + 24 B auth = 65,536 B).
+    nstu::control::SnapshotFrame exact_max;
+    exact_max.width = nstu::control::kMaximumSnapshotWidth;
+    exact_max.height = nstu::control::kMaximumSnapshotHeight;
+    exact_max.captured_at_unix_milliseconds = 12345;
+    exact_max.jpeg.assign(
+        nstu::control::kMaximumSnapshotTransportJpegBytes, std::byte{0x5a});
+    exact_max.jpeg[0] = std::byte{0xff};
+    exact_max.jpeg[1] = std::byte{0xd8};
+    const auto exact_wire = nstu::control::encode_snapshot_frame(exact_max);
+    assert(exact_wire.size() ==
+           nstu::control::kSnapshotFrameHeaderBytes +
+               nstu::control::kMaximumSnapshotTransportJpegBytes);
+    const auto exact_decoded =
+        nstu::control::decode_snapshot_frame(exact_wire);
+    assert(exact_decoded.has_value());
+    assert(exact_decoded->jpeg == exact_max.jpeg);
+
+    nstu::security::Sha256Digest session_key{};
+    for (std::size_t i = 0; i < session_key.size(); ++i) {
+        session_key[i] = static_cast<std::byte>(0x10 + i);
+    }
+    const auto aead_keys = nstu::control::derive_aead_session_keys(session_key);
+    assert(aead_keys.has_value());
+    nstu::protocol::CommandEnvelope envelope;
+    envelope.type = nstu::protocol::CommandType::snapshot_frame;
+    envelope.request_id = 77;
+    envelope.payload_bytes = static_cast<std::uint32_t>(exact_wire.size());
+
+    const auto aead_payload = nstu::control::encode_authenticated_command_aead(
+        aead_keys->client_to_server_key, aead_keys->client_to_server_iv,
+        envelope, 1, exact_wire);
+    assert(aead_payload.size() ==
+           sizeof(std::uint32_t) + nstu::protocol::kCommandHeaderBytes +
+               nstu::protocol::kMaxCommandPayload);
+    nstu::protocol::TcpFrameParser parser;
+    std::vector<nstu::protocol::TcpFrame> parsed_frames;
+    assert(parser.feed(aead_payload, parsed_frames));
+    assert(parsed_frames.size() == 1);
+    const auto auth_decoded = nstu::control::decode_authenticated_command_aead(
+        aead_keys->client_to_server_key, aead_keys->client_to_server_iv,
+        parsed_frames[0], &error);
+    assert(auth_decoded.has_value());
+    const auto roundtrip_frame =
+        nstu::control::decode_snapshot_frame(auth_decoded->payload);
+    assert(roundtrip_frame.has_value());
+    assert(roundtrip_frame->jpeg == exact_max.jpeg);
+
+    const auto mac_payload = nstu::control::encode_authenticated_command(
+        session_key, envelope, 2, exact_wire);
+    assert(mac_payload.size() ==
+           sizeof(std::uint32_t) + nstu::protocol::kCommandHeaderBytes +
+               nstu::protocol::kMaxCommandPayload);
+    parsed_frames.clear();
+    assert(parser.feed(mac_payload, parsed_frames));
+    assert(parsed_frames.size() == 1);
+    const auto mac_decoded = nstu::control::decode_authenticated_command(
+        session_key, parsed_frames[0], &error);
+    assert(mac_decoded.has_value());
+    const auto mac_roundtrip_frame =
+        nstu::control::decode_snapshot_frame(mac_decoded->payload);
+    assert(mac_roundtrip_frame.has_value());
+    assert(mac_roundtrip_frame->jpeg == exact_max.jpeg);
+
+    // One byte over the transport JPEG budget must reject cleanly at both encode
+    // and decode boundaries without exceeding kMaxCommandPayload.
+    auto over_max = exact_max;
+    over_max.jpeg.push_back(std::byte{0xd9});
+    assert(nstu::control::encode_snapshot_frame(over_max).empty());
+
+    auto forged_over_max = exact_wire;
+    const std::uint32_t over_bytes = static_cast<std::uint32_t>(
+        nstu::control::kMaximumSnapshotTransportJpegBytes + 1);
+    forged_over_max[16] = static_cast<std::byte>(over_bytes & 0xffu);
+    forged_over_max[17] = static_cast<std::byte>((over_bytes >> 8u) & 0xffu);
+    forged_over_max[18] = static_cast<std::byte>((over_bytes >> 16u) & 0xffu);
+    forged_over_max[19] = static_cast<std::byte>((over_bytes >> 24u) & 0xffu);
+    forged_over_max.push_back(std::byte{0xd9});
+    assert(!nstu::control::decode_snapshot_frame(forged_over_max).has_value());
     return 0;
 }

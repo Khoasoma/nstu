@@ -1,5 +1,6 @@
 #include "nstu/control_channel.hpp"
 
+#include <winsock2.h>
 #include <windows.h>
 #include <bcrypt.h>
 
@@ -898,6 +899,57 @@ std::optional<AuthenticatedCommand> AuthenticatedControlChannel::receive(
 bool AuthenticatedControlChannel::wait_readable(std::uint32_t timeout_ms,
                                                 std::string* error) const {
     return socket_.wait_readable(timeout_ms, error);
+}
+
+bool AuthenticatedControlChannel::wait_readable_or_wake(
+    std::uint32_t timeout_ms, void* wake_event_handle,
+    bool* woken_by_event, std::string* error) const {
+    if (woken_by_event != nullptr) {
+        *woken_by_event = false;
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    if (wake_event_handle == nullptr) {
+        return wait_readable(timeout_ms, error);
+    }
+#if defined(_WIN32)
+    if (!socket_.is_open() ||
+        socket_.native_handle() == net::kInvalidNativeHandle) {
+        set_error(error, "socket is not open");
+        return false;
+    }
+    SOCKET sock = static_cast<SOCKET>(socket_.native_handle());
+    WSAEVENT sock_event = WSACreateEvent();
+    if (sock_event == WSA_INVALID_EVENT) {
+        return wait_readable(timeout_ms, error);
+    }
+    const int select_result = WSAEventSelect(sock, sock_event, FD_READ | FD_CLOSE);
+    HANDLE handles[2] = {sock_event, static_cast<HANDLE>(wake_event_handle)};
+    const DWORD wait = select_result == 0
+        ? WaitForMultipleObjects(2, handles, FALSE, timeout_ms)
+        : WAIT_FAILED;
+    WSAEventSelect(sock, nullptr, 0);
+    u_long blocking = 0;
+    ioctlsocket(sock, FIONBIO, &blocking);
+    WSACloseEvent(sock_event);
+    if (wait == WAIT_OBJECT_0 + 1) {
+        if (woken_by_event != nullptr) {
+            *woken_by_event = true;
+        }
+        return false;
+    }
+    if (wait == WAIT_OBJECT_0) {
+        return true;
+    }
+    if (wait == WAIT_TIMEOUT) {
+        return false;
+    }
+    set_error(error, "socket wait failed");
+    return false;
+#else
+    return wait_readable(timeout_ms, error);
+#endif
 }
 
 bool AuthenticatedControlChannel::is_open() const noexcept {

@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <cassert>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -295,6 +296,68 @@ int main() {
         clients.push_back(c_zero);
         assert(!resolve_remote_session_target(clients, 9, &target, &error));
         assert(error == "client address is not a valid numeric IPv4 or IPv6 host");
+    }
+
+    {
+        RemoteSessionProcess session(config());
+        std::string error;
+        assert(session.start({10, L"127.0.0.1"},
+                             [](std::uint64_t, std::string* denial) {
+                                 if (denial != nullptr) *denial = "authorization denied";
+                                 return false;
+                             },
+                             &error));
+        assert(wait_until([&] {
+            return session.snapshot().state == RemoteSessionState::failed;
+        }));
+        bool found_failed = false;
+        for (const auto& event : session.drain_events()) {
+            if (event.state != RemoteSessionState::failed) continue;
+            found_failed = true;
+            assert(event.reason == RemoteSessionStopReason::launch_failed);
+            assert(event.reason != RemoteSessionStopReason::preflight_failed);
+        }
+        assert(found_failed);
+    }
+
+    {
+        auto tcp_config = config();
+        tcp_config.host_port = 1;
+        tcp_config.preflight_timeout = 1500ms;
+        RemoteSessionProcess session(std::move(tcp_config));
+        std::string error;
+        const auto started = std::chrono::steady_clock::now();
+        assert(session.start({11, L"127.0.0.1"}, allow, &error));
+        assert(std::chrono::steady_clock::now() - started < 300ms);
+        assert(wait_until([&] {
+            return session.snapshot().state == RemoteSessionState::failed;
+        }));
+    }
+
+    {
+        RemoteSessionProcess session(config());
+        std::atomic_bool release_authorization{false};
+        std::string error;
+        assert(session.start({12, L"127.0.0.1"},
+                             [&release_authorization](std::uint64_t,
+                                                      std::string*) {
+                                 while (!release_authorization.load())
+                                     std::this_thread::sleep_for(1ms);
+                                 return true;
+                             },
+                             &error));
+        session.stop(RemoteSessionStopReason::selected_client_changed);
+        release_authorization.store(true);
+        assert(wait_until([&] {
+            return session.snapshot().state == RemoteSessionState::failed;
+        }));
+        bool found_failed = false;
+        for (const auto& event : session.drain_events()) {
+            if (event.state != RemoteSessionState::failed) continue;
+            found_failed = true;
+            assert(event.reason == RemoteSessionStopReason::selected_client_changed);
+        }
+        assert(found_failed);
     }
 
     return 0;

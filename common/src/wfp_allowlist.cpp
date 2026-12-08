@@ -437,6 +437,15 @@ bool WfpWebsiteAllowlist::clear(std::string* error) {
         set_error(error, "FwpmEngineOpen0 failed", status);
         return false;
     }
+    bool had_error = false;
+    const auto record_error = [&](const char* message, DWORD result) {
+        had_error = true;
+        const std::string previous = error != nullptr ? *error : std::string{};
+        set_error(error, message, result);
+        if (error != nullptr && !previous.empty()) {
+            *error = previous + "; " + *error;
+        }
+    };
     const std::array<GUID, 12> fixed_keys{
         kBlockDefaultDenyV4Key,
         kBlockDefaultDenyV6Key,
@@ -452,7 +461,11 @@ bool WfpWebsiteAllowlist::clear(std::string* error) {
         kBlockHttpsKey,
     };
     for (const auto& key : fixed_keys) {
-        (void)FwpmFilterDeleteByKey0(engine, &key);
+        const DWORD result = FwpmFilterDeleteByKey0(engine, &key);
+        if (result != ERROR_SUCCESS &&
+            result != static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND)) {
+            record_error("FwpmFilterDeleteByKey0 failed", result);
+        }
     }
 
     // Permit filters have deterministic keys in bounded namespaces. Remove
@@ -483,8 +496,23 @@ bool WfpWebsiteAllowlist::clear(std::string* error) {
         }
     }
 
-    (void)FwpmSubLayerDeleteByKey0(engine, &kSubLayerKey);
-    (void)FwpmProviderDeleteByKey0(engine, &kProviderKey);
+    const DWORD sublayer_result =
+        FwpmSubLayerDeleteByKey0(engine, &kSubLayerKey);
+    if (sublayer_result != ERROR_SUCCESS &&
+        sublayer_result != static_cast<DWORD>(FWP_E_SUBLAYER_NOT_FOUND)) {
+        record_error("FwpmSubLayerDeleteByKey0 failed", sublayer_result);
+    }
+    const DWORD provider_result =
+        FwpmProviderDeleteByKey0(engine, &kProviderKey);
+    if (provider_result != ERROR_SUCCESS &&
+        provider_result != static_cast<DWORD>(FWP_E_PROVIDER_NOT_FOUND)) {
+        record_error("FwpmProviderDeleteByKey0 failed", provider_result);
+    }
+    if (had_error) {
+        FwpmEngineClose0(engine);
+        active_ = false;
+        return false;
+    }
     FwpmEngineClose0(engine);
     active_ = false;
     (void)error;

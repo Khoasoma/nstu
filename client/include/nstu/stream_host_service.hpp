@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
@@ -19,6 +20,25 @@ bool ensure_stream_host_state_directory(std::string* error = nullptr);
 
 // Queries whether the stream host Windows service is currently running.
 [[nodiscard]] bool is_stream_host_service_running() noexcept;
+
+// Result of a readiness wait; allows callers to distinguish timeout from hard failure without throwing.
+enum class StreamHostReadiness {
+    ready,         // Service is running and port 47984 is accepting.
+    not_installed, // Service is not registered; no wait attempted.
+    timeout,       // Deadline elapsed before readiness was confirmed.
+    error,         // Service entered a failed or stopped state during wait.
+};
+
+// Waits up to deadline_ms milliseconds for the service and loopback port 47984
+// to become ready, polling every poll_ms milliseconds. Safe to call from any
+// thread; does not modify application global state.
+[[nodiscard]] StreamHostReadiness
+wait_for_stream_host_ready(uint32_t deadline_ms = 10000,
+                           uint32_t poll_ms = 250) noexcept;
+
+// Returns true if TCP port 47984 on 127.0.0.1 is currently accepting connections
+// using a nonblocking connect probe.
+[[nodiscard]] bool is_stream_host_port_open() noexcept;
 
 // Starts the stream host Windows service on demand if installed and not already running.
 // If the service is not installed, fails gracefully without throwing.
@@ -57,9 +77,13 @@ public:
     // Queries whether the supervisor currently considers the remote session active.
     [[nodiscard]] bool is_session_active() const noexcept;
 
+    // Returns the readiness result from the most recent handle_remote_session_start call.
+    [[nodiscard]] StreamHostReadiness last_readiness() const noexcept;
+
 private:
     bool session_active_ = false;
     bool service_started_by_supervisor_ = false;
+    StreamHostReadiness last_readiness_ = StreamHostReadiness::not_installed;
 };
 
 } // namespace nstu::client

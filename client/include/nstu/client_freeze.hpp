@@ -1,7 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
 #include <string>
+#include <string_view>
+#include "nstu/auth.hpp"
 
 // Managed ("frozen") mode. A frozen machine keeps the NSTU service running:
 // the service refuses a stop from the service control manager and the
@@ -17,12 +22,41 @@
 // administrative act rather than a click.
 namespace nstu::client {
 
+// Holds the directory chain and exclusive part handle through hashing/publication.
+class StagedHandoutSession {
+public:
+    StagedHandoutSession();
+    ~StagedHandoutSession();
+    StagedHandoutSession(StagedHandoutSession&&) noexcept;
+    StagedHandoutSession& operator=(StagedHandoutSession&&) noexcept;
+    StagedHandoutSession(const StagedHandoutSession&) = delete;
+    StagedHandoutSession& operator=(const StagedHandoutSession&) = delete;
+
+    [[nodiscard]] bool begin(const std::filesystem::path& data_root,
+        std::string_view filename, std::string* error = nullptr);
+    [[nodiscard]] bool write_chunk(std::span<const std::byte> bytes,
+        std::string* error = nullptr);
+    [[nodiscard]] bool verify_sha256(const security::Sha256Digest& expected,
+        std::uint64_t expected_size, std::string* error = nullptr);
+    [[nodiscard]] bool publish(const std::filesystem::path& public_base,
+        std::string_view filename, std::filesystem::path* published_path = nullptr,
+        std::string* error = nullptr);
+    void abort() noexcept;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 inline constexpr const wchar_t* kManagedServiceName = L"nstu-service";
 
 // A custom service control that tells a running service to re-read the flag,
 // so a local thaw takes effect without a restart. 128 and 129 are already the
 // lock and unlock controls.
 inline constexpr std::uint32_t kFreezeReloadControl = 130;
+inline constexpr std::uint32_t kEmergencyStopExamControl = 131;
+
+[[nodiscard]] bool emergency_stop_exam_locally(std::string* error = nullptr);
 
 // Where the flag is written. It is a plain registry value rather than anything
 // sealed, and that is deliberate: an administrator is allowed to thaw this

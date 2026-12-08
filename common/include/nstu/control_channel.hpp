@@ -127,6 +127,9 @@ public:
         std::string* error = nullptr);
     [[nodiscard]] bool wait_readable(std::uint32_t timeout_ms,
                                      std::string* error = nullptr) const;
+    [[nodiscard]] bool wait_readable_or_wake(
+        std::uint32_t timeout_ms, void* wake_event_handle,
+        bool* woken_by_event = nullptr, std::string* error = nullptr) const;
     [[nodiscard]] bool is_open() const noexcept;
     [[nodiscard]] bool is_aead() const noexcept;
     void close() noexcept;

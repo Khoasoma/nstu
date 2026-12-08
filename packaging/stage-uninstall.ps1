@@ -2,7 +2,9 @@ param(
     [Parameter(Mandatory = $true)][ValidateSet("Client", "Server")]
     [string]$Role,
     [Parameter(Mandatory = $true)][string]$InstallRoot,
-    [Parameter(Mandatory = $true)][string]$UninstallerPath
+    [Parameter(Mandatory = $true)][string]$UninstallerPath,
+    [switch]$AfterRestart,
+    [switch]$PendingReboot
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,6 +12,10 @@ $taskName = "NSTU-FinalizeUninstall"
 $stateRoot = Join-Path $env:ProgramData "NSTU"
 $statePath = Join-Path $stateRoot "uninstall-state.json"
 
+if (-not [IO.Path]::IsPathRooted($InstallRoot) -or
+    -not [IO.Path]::IsPathRooted($UninstallerPath)) {
+    throw "InstallRoot and UninstallerPath must be absolute paths."
+}
 $installRootFull = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
 $uninstallerFull = [IO.Path]::GetFullPath($UninstallerPath)
 $installRootName = [IO.Path]::GetPathRoot($installRootFull)
@@ -17,10 +23,7 @@ if ([string]::IsNullOrWhiteSpace($installRootName) -or
     $installRootFull -eq $installRootName.TrimEnd('\')) {
     throw "InstallRoot must be an absolute NSTU installation directory, not a drive root."
 }
-if (-not $uninstallerFull.StartsWith($installRootFull + '\',
-        [StringComparison]::OrdinalIgnoreCase) -or
-    -not [string]::Equals((Split-Path -Leaf $uninstallerFull),
-                          "Uninstall.exe",
+if (-not [string]::Equals($uninstallerFull, (Join-Path $installRootFull "Uninstall.exe"),
                           [StringComparison]::OrdinalIgnoreCase)) {
     throw "UninstallerPath must be the installed Uninstall.exe below InstallRoot."
 }
@@ -33,6 +36,9 @@ $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "Staging NSTU removal requires Administrator privileges."
 }
+
+$finalizeScript = Join-Path $PSScriptRoot "finalize-uninstall.ps1"
+& $finalizeScript -Role $Role -InstallRoot $installRootFull -AfterRestart:$AfterRestart
 
 $active = [Collections.Generic.List[string]]::new()
 foreach ($name in @("DFServ", "DeepFrz")) {
@@ -59,6 +65,28 @@ if ($active.Count -gt 0) {
     throw "Deep Freeze protection appears active. Boot Thawed, disable protection, and retry."
 }
 
+function Test-NstuRestartRequired {
+    param([switch]$PendingReboot)
+
+    $requiresRestart = [bool]$PendingReboot
+    try {
+        $filter = Get-CimInstance -Namespace "root\standardcimv2\embedded" `
+            -ClassName UWF_Filter -ErrorAction Stop
+        if ($null -eq $filter -or $filter.CurrentEnabled -isnot [bool] -or
+            $filter.NextEnabled -isnot [bool]) {
+            throw "Unable to determine current and next-session UWF protection."
+        }
+        if ($filter.NextEnabled) {
+            throw "Disable UWF protection for the next Windows session before uninstalling NSTU."
+        }
+        $requiresRestart = $requiresRestart -or $filter.CurrentEnabled
+    } catch [Microsoft.Management.Infrastructure.CimException] {
+        if ($_.Exception.NativeErrorCode -notin @("InvalidNamespace", "InvalidClass")) { throw }
+    }
+    return $requiresRestart
+}
+if (-not (Test-NstuRestartRequired -PendingReboot:$PendingReboot)) { exit 0 }
+
 New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
 $state = [ordered]@{
     schema = 2
@@ -66,22 +94,24 @@ $state = [ordered]@{
     install_root = $installRootFull
     uninstaller = $uninstallerFull
     staged_utc = [DateTimeOffset]::UtcNow.ToString("o")
-    boot_utc = [DateTimeOffset]::UtcNow.AddMilliseconds(
-        -[Environment]::TickCount64).ToString("o")
-    uptime_ms = [Environment]::TickCount64
+    boot_utc = ([DateTimeOffset](Get-CimInstance Win32_OperatingSystem `
+        -ErrorAction Stop).LastBootUpTime.ToUniversalTime()).ToString("o")
 }
+$temporaryState = $statePath + "." + [guid]::NewGuid().ToString("N") + ".tmp"
 try {
     $state | ConvertTo-Json -Depth 5 |
-        Set-Content -LiteralPath $statePath -Encoding UTF8
+        Set-Content -LiteralPath $temporaryState -Encoding UTF8
     $action = New-ScheduledTaskAction -Execute $state.uninstaller `
         -Argument "/S /AFTERRESTART=1"
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $system = New-ScheduledTaskPrincipal -UserId "SYSTEM" `
         -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName $taskName -Action $action `
+    Register-ScheduledTask -TaskName $taskName -TaskPath "\" -Action $action `
         -Trigger $trigger -Principal $system -Force | Out-Null
+    Move-Item -LiteralPath $temporaryState -Destination $statePath -Force -ErrorAction Stop
 } catch {
-    Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $temporaryState -Force -ErrorAction SilentlyContinue
     throw
 }
-Write-Host "NSTU removal is staged. No service, process, or package file was changed. Restart Windows to continue."
+Write-Host "NSTU removal is staged. Uninstall identity was retained. Restart Windows to continue."
+exit 3010

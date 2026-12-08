@@ -57,6 +57,14 @@ inline constexpr std::uint16_t kMaximumSnapshotIntervalSeconds = 10;
 inline constexpr std::uint16_t kMaximumSnapshotWidth = 1280;
 inline constexpr std::uint16_t kMaximumSnapshotHeight = 720;
 inline constexpr std::size_t kMaximumSnapshotJpegBytes = 512u * 1024u;
+inline constexpr std::size_t kSnapshotFrameHeaderBytes = 20;
+inline constexpr std::size_t kAuthenticatedCommandOverheadBytes =
+    sizeof(std::uint64_t) + security::kControlAuthTagBytes;
+// Maximum JPEG payload inside a wire SnapshotFrame that fits inside one
+// authenticated control command frame (65,536 - 24 auth - 20 frame header).
+inline constexpr std::size_t kMaximumSnapshotTransportJpegBytes =
+    protocol::kMaxCommandPayload - kAuthenticatedCommandOverheadBytes -
+    kSnapshotFrameHeaderBytes;
 
 enum class UwfConfigureOutcome : std::uint8_t {
     armed = 1,

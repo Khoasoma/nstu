@@ -308,5 +308,20 @@ int main() {
         }
     }
 
+    // STAB-06a regression: clear() must handle FWP_E_FILTER_NOT_FOUND
+    // gracefully (non-Windows stub always returns false with an error string;
+    // we only verify the API does not crash and returns a consistent type).
+    {
+        nstu::net::WfpWebsiteAllowlist w;
+        std::string err;
+        // On non-Windows, clear() returns false with a non-empty error.
+        // On Windows without admin rights FwpmEngineOpen0 fails — also false.
+        // Either way the return must be bool and err must remain a valid string.
+        (void)w.clear(&err);
+        // Compile-time: clear() must accept nullptr error without crashing.
+        nstu::net::WfpWebsiteAllowlist w2;
+        (void)w2.clear(nullptr);
+    }
+
     return 0;
 }

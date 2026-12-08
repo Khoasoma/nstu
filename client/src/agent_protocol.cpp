@@ -73,7 +73,7 @@ bool valid_type(AgentMessageType type) noexcept {
            type <= AgentMessageType::exam_programming_response;
 }
 
-// Pairing text reaches the agent from the network and lands directly on a
+// Pairing names and addresses reach the agent from the network and land on a
 // screen, so it is held to printable ASCII here rather than trusted to be
 // harmless. The discovery beacon sanitizes names too; this is the side that
 // has to be right even if it did not.
@@ -85,6 +85,40 @@ bool printable_text(std::string_view text, std::size_t maximum) noexcept {
         const auto value = static_cast<unsigned char>(character);
         return value >= 0x20 && value < 0x7f;
     });
+}
+
+bool printable_utf8_text(std::string_view text, std::size_t maximum) noexcept {
+    if (text.empty() || text.size() > maximum) {
+        return false;
+    }
+    for (std::size_t index = 0; index < text.size();) {
+        const auto first = static_cast<unsigned char>(text[index++]);
+        if (first < 0x80u) {
+            if (first < 0x20u || first == 0x7fu) return false;
+            continue;
+        }
+        std::size_t remaining = 0;
+        std::uint32_t codepoint = 0;
+        std::uint32_t minimum = 0;
+        if (first >= 0xc2u && first <= 0xdfu) {
+            remaining = 1; codepoint = first & 0x1fu; minimum = 0x80u;
+        } else if (first >= 0xe0u && first <= 0xefu) {
+            remaining = 2; codepoint = first & 0x0fu; minimum = 0x800u;
+        } else if (first >= 0xf0u && first <= 0xf4u) {
+            remaining = 3; codepoint = first & 0x07u; minimum = 0x10000u;
+        } else {
+            return false;
+        }
+        if (remaining > text.size() - index) return false;
+        for (std::size_t continuation = 0; continuation < remaining; ++continuation) {
+            const auto next = static_cast<unsigned char>(text[index++]);
+            if ((next & 0xc0u) != 0x80u) return false;
+            codepoint = (codepoint << 6u) | (next & 0x3fu);
+        }
+        if (codepoint < minimum || codepoint > 0x10ffffu ||
+            (codepoint >= 0xd800u && codepoint <= 0xdfffu)) return false;
+    }
+    return true;
 }
 
 void append_text(std::vector<std::byte>& output, std::string_view text) {
@@ -395,7 +429,7 @@ std::optional<AgentPairingCode> decode_agent_pairing_code(
 
 std::vector<std::byte> encode_agent_pairing_status(
     const AgentPairingStatus& status) {
-    if (!printable_text(status.detail, kMaximumPairingTextBytes)) {
+    if (!printable_utf8_text(status.detail, kMaximumPairingTextBytes)) {
         return {};
     }
     std::vector<std::byte> payload;
@@ -411,7 +445,7 @@ std::optional<AgentPairingStatus> decode_agent_pairing_status(
     if (!read_le(payload, offset, status.outcome) ||
         !read_text(payload, offset, status.detail) ||
         offset != payload.size() ||
-        !printable_text(status.detail, kMaximumPairingTextBytes)) {
+        !printable_utf8_text(status.detail, kMaximumPairingTextBytes)) {
         return std::nullopt;
     }
     return status;

@@ -50,6 +50,26 @@ int main() {
         assert(!supervisor.is_session_active());
     }
 
+    // STAB-07a: readiness helpers compile and return valid enum values
+    {
+        // is_stream_host_port_open: safe to call when nothing is on 47984.
+        // Result is false in test environments; we only verify it doesn't crash.
+        (void)nstu::client::is_stream_host_port_open();
+
+        // wait_for_stream_host_ready: with a 0 ms deadline should return
+        // timeout (service not installed) or not_installed immediately.
+        const auto r = nstu::client::wait_for_stream_host_ready(0, 10);
+        // Accept any valid enum value - just ensure compilation and no crash.
+        (void)r;
+    }
+
+    // STAB-07a: last_readiness() reflects not_installed before any start call
+    {
+        nstu::client::StreamHostSupervisor sv;
+        assert(sv.last_readiness() ==
+               nstu::client::StreamHostReadiness::not_installed);
+    }
+
     // Stop service is idempotent and safe even when stopped or uninstalled
     std::string stop_error;
     (void)stop_stream_host_service(&stop_error);

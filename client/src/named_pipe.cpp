@@ -6,6 +6,7 @@
 #include <sddl.h>
 #include <wtsapi32.h>
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -16,6 +17,52 @@ namespace {
 void set_error(std::string* error, const char* message) {
     if (error != nullptr) {
         *error = message;
+    }
+}
+
+std::wstring get_full_path(const std::wstring& input) {
+    DWORD capacity = MAX_PATH;
+    std::vector<wchar_t> buffer(capacity);
+    for (;;) {
+        const DWORD length = GetFullPathNameW(input.c_str(), capacity,
+                                              buffer.data(), nullptr);
+        if (length == 0) {
+            return {};
+        }
+        if (length < capacity) {
+            return std::wstring(buffer.data(), length);
+        }
+        if (length >= 32768) {
+            return {};
+        }
+        capacity = length + 1;
+        buffer.resize(capacity);
+    }
+}
+
+bool process_image_matches(HANDLE process, std::wstring_view expected_image_path,
+                           const char* mismatch_error, std::string* error) {
+    DWORD capacity = MAX_PATH;
+    std::vector<wchar_t> buffer(capacity);
+    for (;;) {
+        DWORD length = capacity;
+        if (QueryFullProcessImageNameW(process, 0, buffer.data(), &length)) {
+            const auto actual = get_full_path(std::wstring(buffer.data(), length));
+            const auto expected = get_full_path(std::wstring(expected_image_path));
+            if (!actual.empty() && !expected.empty() &&
+                CompareStringOrdinal(actual.c_str(), -1, expected.c_str(), -1,
+                                     TRUE) == CSTR_EQUAL) {
+                return true;
+            }
+            set_error(error, mismatch_error);
+            return false;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || capacity >= 32768) {
+            set_error(error, "QueryFullProcessImageNameW failed");
+            return false;
+        }
+        capacity = std::min<DWORD>(capacity * 2, 32768);
+        buffer.resize(capacity);
     }
 }
 
@@ -80,9 +127,12 @@ bool NamedPipe::wait_for_client(std::string* error) const {
 
 bool NamedPipe::validate_client_process(
     std::wstring_view expected_image_path, std::uint32_t* session_id,
-    std::string* error) const {
+    std::string* error, PipeProcessIncarnation* incarnation) const {
     if (session_id != nullptr) {
         *session_id = 0;
+    }
+    if (incarnation != nullptr) {
+        *incarnation = {};
     }
     if (!is_open()) {
         set_error(error, "pipe is not open");
@@ -101,7 +151,8 @@ bool NamedPipe::validate_client_process(
         return false;
     }
 
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+    // CheckRemoteDebuggerPresent requires PROCESS_QUERY_INFORMATION.
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE,
                                  client_pid);
     if (process == nullptr) {
         set_error(error, "OpenProcess for pipe client failed");
@@ -110,6 +161,18 @@ bool NamedPipe::validate_client_process(
 
     bool valid = false;
     do {
+        BOOL being_debugged = FALSE;
+        if (!CheckRemoteDebuggerPresent(process, &being_debugged) ||
+            being_debugged != FALSE) {
+            set_error(error, "pipe client is under a debugger");
+            break;
+        }
+        FILETIME creation{}, exit_time{}, kernel_time{}, user_time{};
+        if (!GetProcessTimes(process, &creation, &exit_time, &kernel_time,
+                             &user_time)) {
+            set_error(error, "GetProcessTimes for pipe client failed");
+            break;
+        }
         DWORD client_session = 0;
         if (!ProcessIdToSessionId(client_pid, &client_session) ||
             client_session == 0) {
@@ -135,64 +198,60 @@ bool NamedPipe::validate_client_process(
             break;
         }
 
-        DWORD capacity = MAX_PATH;
-        std::vector<wchar_t> image_buffer(capacity);
-        std::wstring image_path;
-        for (;;) {
-            DWORD image_length = capacity;
-            if (QueryFullProcessImageNameW(process, 0, image_buffer.data(),
-                                           &image_length)) {
-                image_path.assign(image_buffer.data(), image_length);
-                break;
-            }
-            const DWORD query_error = GetLastError();
-            if (query_error != ERROR_INSUFFICIENT_BUFFER || capacity >= 32768) {
-                set_error(error, "QueryFullProcessImageNameW failed");
-                break;
-            }
-            capacity = std::min<DWORD>(capacity * 2, 32768);
-            image_buffer.resize(capacity);
-        }
-        if (image_path.empty()) {
-            break;
-        }
-
-        auto get_full_path = [](const std::wstring& input) {
-            DWORD path_capacity = MAX_PATH;
-            std::vector<wchar_t> path_buffer(path_capacity);
-            for (;;) {
-                const DWORD path_length = GetFullPathNameW(
-                    input.c_str(), path_capacity, path_buffer.data(), nullptr);
-                if (path_length == 0) {
-                    return std::wstring{};
-                }
-                if (path_length < path_capacity) {
-                    return std::wstring(path_buffer.data(), path_length);
-                }
-                if (path_length >= 32768) {
-                    return std::wstring{};
-                }
-                path_capacity = path_length + 1;
-                path_buffer.resize(path_capacity);
-            }
-        };
-        const std::wstring actual_full_path = get_full_path(image_path);
-        const std::wstring expected_full_path =
-            get_full_path(std::wstring(expected_image_path));
-        if (actual_full_path.empty() || expected_full_path.empty() ||
-            CompareStringOrdinal(actual_full_path.c_str(), -1,
-                                 expected_full_path.c_str(), -1, TRUE) !=
-                CSTR_EQUAL) {
-            set_error(error, "pipe client image path does not match NSTU agent");
+        if (!process_image_matches(process, expected_image_path,
+                "pipe client image path does not match NSTU agent", error)) {
             break;
         }
 
         if (session_id != nullptr) {
             *session_id = client_session;
         }
+        if (incarnation != nullptr) {
+            incarnation->pid = client_pid;
+            incarnation->creation_time_100ns =
+                (static_cast<std::uint64_t>(creation.dwHighDateTime) << 32u) |
+                creation.dwLowDateTime;
+        }
         valid = true;
     } while (false);
 
+    CloseHandle(process);
+    return valid;
+}
+
+bool NamedPipe::validate_server_process(std::wstring_view expected_image_path,
+                                        bool require_session_zero,
+                                        std::string* error) const {
+    if (!is_open()) {
+        set_error(error, "pipe is not open");
+        return false;
+    }
+    if (expected_image_path.empty()) {
+        set_error(error, "expected server image path is empty");
+        return false;
+    }
+    DWORD server_pid = 0;
+    if (!GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(handle_),
+                                     &server_pid) || server_pid == 0) {
+        set_error(error, "GetNamedPipeServerProcessId failed");
+        return false;
+    }
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                        server_pid);
+    if (process == nullptr) {
+        set_error(error, "OpenProcess for pipe server failed");
+        return false;
+    }
+    DWORD server_session = 0;
+    bool valid = false;
+    if (!ProcessIdToSessionId(server_pid, &server_session)) {
+        set_error(error, "ProcessIdToSessionId for pipe server failed");
+    } else if (require_session_zero && server_session != 0) {
+        set_error(error, "pipe server is not running in Session 0");
+    } else {
+        valid = process_image_matches(process, expected_image_path,
+            "pipe server image path does not match NSTU service", error);
+    }
     CloseHandle(process);
     return valid;
 }
@@ -206,7 +265,9 @@ bool NamedPipe::connect_client(std::wstring_view name, std::uint32_t timeout_ms,
         return false;
     }
     const HANDLE pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                    0, nullptr, OPEN_EXISTING, 0, nullptr);
+                                    0, nullptr, OPEN_EXISTING,
+                                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                                    nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
         set_error(error, "named pipe client connection failed");
         return false;

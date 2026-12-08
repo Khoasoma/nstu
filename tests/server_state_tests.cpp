@@ -1,5 +1,6 @@
 #include "nstu/client_registry.hpp"
 #include "nstu/operator_role.hpp"
+#include "nstu/remote_input_tracker.hpp"
 #include "nstu/snapshot_generation_gate.hpp"
 #include "nstu/stream_rearm_watchdog.hpp"
 #include "nstu/support_bundle.hpp"
@@ -525,6 +526,62 @@ int main() {
         assert(imported.profile.room_name == "Lab 501");
         assert(imported.profile.seats.size() == 2);
         assert(imported.profile.allowed_websites.size() == 1);
+    }
+    {
+        // Remote input keeps capture until both mouse buttons are released.
+        nstu::server::RemoteInputTracker tracker;
+        assert(!tracker.any_mouse_down());
+        tracker.record_left_down();
+        tracker.record_right_down();
+        tracker.record_left_up();
+        assert(tracker.any_mouse_down());
+        tracker.record_right_up();
+        assert(!tracker.any_mouse_down());
+        assert(tracker.flush_releases().empty());
+    }
+    {
+        // Remote input flush releases each held key and button exactly once.
+        using nstu::wire::RemoteInputFlags;
+        using nstu::wire::RemoteInputType;
+        nstu::server::RemoteInputTracker tracker;
+        tracker.record_key_down(0x10);
+        tracker.record_key_down(0x41);
+        tracker.record_key_down(0x41);
+        tracker.record_key_down(0x42);
+        tracker.record_key_up(0x42);
+        tracker.record_key_up(0x43);
+        tracker.record_left_down();
+        tracker.record_right_down();
+        tracker.record_mouse_move(1234, 5678);
+        tracker.record_mouse_move(2345, 6789);
+
+        const auto releases = tracker.flush_releases();
+        assert(releases.size() == 4);
+        assert(releases[0].virtual_key == 0x10);
+        assert(releases[1].virtual_key == 0x41);
+        for (std::size_t i = 0; i < 2; ++i) {
+            assert(releases[i].input_type ==
+                   static_cast<std::uint8_t>(RemoteInputType::keyboard));
+            assert(releases[i].flags ==
+                   static_cast<std::uint8_t>(RemoteInputFlags::key_up));
+            assert(releases[i].reserved == 0);
+        }
+        const auto mouse_flags =
+            static_cast<std::uint8_t>(RemoteInputFlags::mouse_absolute) |
+            static_cast<std::uint8_t>(RemoteInputFlags::mouse_normalized);
+        assert(releases[2].flags ==
+               (mouse_flags | static_cast<std::uint8_t>(RemoteInputFlags::mouse_left_up)));
+        assert(releases[3].flags ==
+               (mouse_flags | static_cast<std::uint8_t>(RemoteInputFlags::mouse_right_up)));
+        for (std::size_t i = 2; i < releases.size(); ++i) {
+            assert(releases[i].input_type ==
+                   static_cast<std::uint8_t>(RemoteInputType::mouse));
+            assert(releases[i].x == 2345);
+            assert(releases[i].y == 6789);
+            assert(releases[i].reserved == 0);
+        }
+        assert(!tracker.any_mouse_down());
+        assert(tracker.flush_releases().empty());
     }
     return 0;
 }

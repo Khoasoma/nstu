@@ -29,6 +29,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -67,6 +68,18 @@ void set_error(std::string* error, std::string message) {
     if (error != nullptr) {
         *error = std::move(message);
     }
+}
+
+bool valid_utf8_chat(std::string_view text) noexcept {
+    if (text.empty() || text.size() > 4096 ||
+        std::any_of(text.begin(), text.end(), [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return value < 0x20u || value == 0x7fu;
+        })) {
+        return false;
+    }
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                               static_cast<int>(text.size()), nullptr, 0) > 0;
 }
 
 std::uint64_t unix_seconds_now() {
@@ -109,6 +122,7 @@ using AuthPublicationHook = std::function<void(
     bool, net::ConnectionId, std::function<void()>)>;
 RegistryMutationHook g_registry_mutation_hook;
 AuthPublicationHook g_auth_publication_hook;
+std::function<void(protocol::CommandType, std::function<void()>)> g_authenticated_send_hook;
 
 enum class ExamAdmissionTestPoint { selected, before_send };
 using ExamAdmissionHook = std::function<void(
@@ -370,6 +384,9 @@ public:
         protocol::TcpFrameParser parser;
         protocol::ConnectionPreamble preamble;
         security::AuthHello hello;
+        // Mirrored only under states_mutex_ for pairing rotation sweeps.
+        security::ClientId auth_client_id{};
+        std::uint32_t auth_key_id = 0;
         security::AuthChallenge challenge;
         std::vector<std::byte> pre_shared_key;
         security::Sha256Digest session_key{};
@@ -1057,11 +1074,11 @@ public:
                 set_error(error, "exam stop connection was superseded");
                 return false;
             }
-            if (!send_authenticated_locked(
-                    *state, protocol::CommandType::exam_stop,
-                    next_request_id_.fetch_add(1), {}, error)) {
-                return false;
-            }
+        }
+        if (!send_authenticated_locked(
+                *state, protocol::CommandType::exam_stop,
+                next_request_id_.fetch_add(1), {}, error)) {
+            return false;
         }
         // Remove only after the stop command was queued successfully.  If a
         // connection is unavailable, retaining the context allows a later
@@ -1145,10 +1162,12 @@ public:
             set_error(error, "client exam has already begun");
             return false;
         }
-        std::scoped_lock ownership_lock(states_mutex_);
-        if (!is_current_state_locked(*state)) {
-            set_error(error, "exam begin connection was superseded");
-            return false;
+        {
+            std::scoped_lock ownership_lock(states_mutex_);
+            if (!is_current_state_locked(*state)) {
+                set_error(error, "exam begin connection was superseded");
+                return false;
+            }
         }
         exam::ExamBeginCommand begin;
         begin.package_id = context.package_id;
@@ -1549,6 +1568,22 @@ public:
         for (auto& entry : previous) {
             security::secure_zero(entry.key);
         }
+        std::vector<net::ConnectionId> stale_connections;
+        {
+            std::scoped_lock ownership_lock(states_mutex_);
+            for (const auto& [id, state] : states_) {
+                if (state->auth_key_id != 0 &&
+                    state->auth_client_id == *client_id &&
+                    state->auth_key_id < *key_id) {
+                    stale_connections.push_back(id);
+                }
+            }
+        }
+        // IDs increase on rotation; a later approval may already own a newer key.
+        // Disconnect callbacks acquire ownership/pairing locks themselves.
+        for (const auto id : stale_connections) {
+            dispatcher_.disconnect(id);
+        }
         const pairing::PairingAccept accept{
             .key_id = *key_id,
             .server_tag = *server_tag,
@@ -1650,6 +1685,12 @@ private:
             wire = control::encode_authenticated_command(
                 state.session_key, envelope, state.send_sequence, payload);
         }
+#ifdef NSTU_CONTROL_PLANE_AUTH_TESTING
+        if (g_authenticated_send_hook) {
+            g_authenticated_send_hook(type,
+                [this, id = state.connection_id] { dispatcher_.disconnect(id); });
+        }
+#endif
         if (wire.empty() ||
             !dispatcher_.send(state.connection_id, wire, error)) {
             return false;
@@ -2141,7 +2182,17 @@ private:
             fail_handshake(state, "authentication identity mismatch");
             return false;
         }
-        auto key = key_store_.resolve(hello->client_id, hello->key_id);
+        std::optional<std::vector<std::byte>> key;
+        {
+            std::scoped_lock ownership_lock(states_mutex_);
+            if (!is_live_state_locked(state)) return false;
+            // KeyStore never calls the control plane or acquires states_mutex_.
+            key = key_store_.resolve(hello->client_id, hello->key_id);
+            if (key) {
+                state.auth_client_id = hello->client_id;
+                state.auth_key_id = hello->key_id;
+            }
+        }
         if (!key) {
             fail_handshake(state, "unknown or revoked client key");
             return false;
@@ -2165,6 +2216,8 @@ private:
             security::encode_auth_challenge(state.challenge));
         wire.insert(wire.end(), challenge.begin(), challenge.end());
         if (!dispatcher_.send(state.connection_id, wire, nullptr)) {
+            security::secure_zero(state.pre_shared_key);
+            state.pre_shared_key.clear();
             return false;
         }
         state.handshake_request_id = frame.envelope.request_id;
@@ -2174,10 +2227,26 @@ private:
 
     bool process_auth_proof(ConnectionState& state,
                             const protocol::TcpFrame& frame) {
+        struct HandshakeKeyWiper {
+            std::vector<std::byte>& key;
+            ~HandshakeKeyWiper() {
+                security::secure_zero(key);
+                key.clear();
+            }
+        } key_wiper{state.pre_shared_key};
         if (frame.envelope.type != protocol::CommandType::auth_proof ||
             frame.envelope.request_id != state.handshake_request_id ||
             frame.payload.size() != security::kSha256Bytes) {
             fail_handshake(state, "unexpected authentication proof");
+            return false;
+        }
+        auto current_key = key_store_.resolve(state.hello.client_id,
+                                              state.hello.key_id);
+        const bool current_key_matches = current_key &&
+            security::constant_time_equal(*current_key, state.pre_shared_key);
+        if (current_key) security::secure_zero(*current_key);
+        if (!current_key_matches) {
+            fail_handshake(state, "client key was revoked or rotated during handshake");
             return false;
         }
         auto expected = security::compute_client_proof(
@@ -2194,8 +2263,6 @@ private:
         security::secure_zero(*expected);
         auto session_key = security::derive_session_key(
             state.pre_shared_key, state.hello, state.challenge);
-        security::secure_zero(state.pre_shared_key);
-        state.pre_shared_key.clear();
         if (!session_key) {
             fail_handshake(state, "session key derivation failed");
             return false;
@@ -2246,22 +2313,35 @@ private:
         record.status = ClientStatus::online;
         record.last_seen = std::chrono::steady_clock::now();
         net::ConnectionId previous_connection = 0;
+        bool live_key_matches = false;
         {
             std::scoped_lock ownership_lock(states_mutex_);
             // Auth acceptance can race transport removal. A shared in-flight
             // state is not authority to republish an already disconnected peer.
             if (!is_live_state_locked(state)) return false;
-            const auto previous = client_connections_.find(registry_id);
-            if (previous != client_connections_.end()) {
-                previous_connection = previous->second;
+            // KeyStore's internal mutex has no path back to states_mutex_.
+            auto live_key = key_store_.resolve(state.hello.client_id,
+                                               state.hello.key_id);
+            live_key_matches = live_key &&
+                security::constant_time_equal(*live_key, state.pre_shared_key);
+            if (live_key) security::secure_zero(*live_key);
+            if (live_key_matches) {
+                const auto previous = client_connections_.find(registry_id);
+                if (previous != client_connections_.end()) {
+                    previous_connection = previous->second;
+                }
+                state.registry_id = registry_id;
+                state.stage = Stage::authenticated;
+                client_connections_[registry_id] = state.connection_id;
+                // Retire before publishing online state, including for registry
+                // snapshot readers that do not take the ownership mutex.
+                (void)registry_.demote_uwf_verification(registry_id);
+                registry_.upsert(std::move(record));
             }
-            state.registry_id = registry_id;
-            state.stage = Stage::authenticated;
-            client_connections_[registry_id] = state.connection_id;
-            // Retire before publishing online state, including for registry
-            // snapshot readers that do not take the ownership mutex.
-            (void)registry_.demote_uwf_verification(registry_id);
-            registry_.upsert(std::move(record));
+        }
+        if (!live_key_matches) {
+            fail_handshake(state, "client key was revoked or rotated during handshake");
+            return false;
         }
 #ifdef NSTU_CONTROL_PLANE_AUTH_TESTING
         // Publication is complete, but the superseded transport is still open.
@@ -2495,13 +2575,14 @@ private:
             return true;
         }
         if (command->envelope.type == protocol::CommandType::client_chat) {
-            // Lenient by design: ignore an empty or oversized line rather than
-            // dropping the connection. Chat is not security-critical.
-            if (!command->payload.empty() && command->payload.size() <= 4096) {
-                record_chat(state.registry_id.load(), false,
-                            std::string(reinterpret_cast<const char*>(
-                                            command->payload.data()),
-                                        command->payload.size()));
+            // Ignore invalid chat without dropping the authenticated connection.
+            if (!command->payload.empty()) {
+                const std::string_view text(
+                    reinterpret_cast<const char*>(command->payload.data()),
+                    command->payload.size());
+                if (valid_utf8_chat(text)) {
+                    record_chat(state.registry_id.load(), false, std::string(text));
+                }
             }
             return true;
         }
@@ -2569,8 +2650,10 @@ private:
                     retained = found != retained_programming_contexts_.end() && matches_exam_context(found->second, request.context);
                 }
                 if (!same && !(recovery && (recovery_only || retained))) return;
-                std::scoped_lock ownership_lock(states_mutex_);
-                if (!is_current_state_locked(*target)) return;
+                {
+                    std::scoped_lock ownership_lock(states_mutex_);
+                    if (!is_current_state_locked(*target)) return;
+                }
                 (void)send_authenticated_locked(*target, protocol::CommandType::exam_programming_response, response_id,
                     std::span<const std::byte>{reinterpret_cast<const std::byte*>(response->json.data()), response->json.size()}, nullptr);
             }, recovery_only);
@@ -2755,6 +2838,8 @@ private:
     }
 
     void fail_handshake(ConnectionState& state, std::string detail) {
+        security::secure_zero(state.pre_shared_key);
+        state.pre_shared_key.clear();
         dispatcher_.record_handshake_failure(state.connection_id,
                                              std::move(detail));
     }
@@ -3455,6 +3540,10 @@ bool ServerControlPlane::send_chat(std::uint64_t client_id,
         set_error(error, "chat message is empty or too long");
         return false;
     }
+    if (!valid_utf8_chat(utf8_message)) {
+        set_error(error, "chat message is not valid UTF-8");
+        return false;
+    }
     const auto payload = std::span<const std::byte>(
         reinterpret_cast<const std::byte*>(utf8_message.data()),
         utf8_message.size());
@@ -3478,6 +3567,10 @@ ServerControlPlane::chat_message_counts() const {
 
 bool ServerControlPlane::start_remote_control(std::uint64_t client_id,
                                               std::string* error) {
+    if (exam_active(client_id)) {
+        set_error(error, "remote control is blocked while an exam is active");
+        return false;
+    }
     return send_command(client_id, protocol::CommandType::remote_start, {},
                         error);
 }
@@ -3485,6 +3578,10 @@ bool ServerControlPlane::start_remote_control(std::uint64_t client_id,
 bool ServerControlPlane::send_remote_input(
     std::uint64_t client_id, const wire::RemoteInputPacket& packet,
     std::string* error) {
+    if (exam_active(client_id)) {
+        set_error(error, "remote control is blocked while an exam is active");
+        return false;
+    }
     if ((packet.input_type !=
              static_cast<std::uint8_t>(wire::RemoteInputType::mouse) &&
          packet.input_type !=
@@ -3620,6 +3717,11 @@ void set_registry_mutation_hook_for_testing(RegistryMutationHook hook) {
 void set_auth_publication_hook_for_testing(AuthPublicationHook hook) {
     std::scoped_lock lock(g_ownership_hook_mutex);
     g_auth_publication_hook = std::move(hook);
+}
+
+void set_authenticated_send_hook_for_testing(
+    std::function<void(protocol::CommandType, std::function<void()>)> hook) {
+    g_authenticated_send_hook = std::move(hook);
 }
 
 void set_telemetry_clock_for_testing(std::optional<TelemetryClockSnapshot> value) {

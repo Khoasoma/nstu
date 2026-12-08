@@ -250,7 +250,7 @@ bool capture_primary_screen_jpeg(JpegImage& image,
     std::uint16_t width = maximum_width;
     std::uint16_t height = maximum_height;
     std::uint8_t attempt_quality = quality;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 10; ++attempt) {
         JpegImage candidate;
         if (!capture_scaled(width, height, attempt_quality, candidate, error)) {
             return false;
@@ -259,10 +259,23 @@ bool capture_primary_screen_jpeg(JpegImage& image,
             image = std::move(candidate);
             return true;
         }
-        width = static_cast<std::uint16_t>(std::max(160, width * 4 / 5));
-        height = static_cast<std::uint16_t>(std::max(90, height * 4 / 5));
-        attempt_quality = static_cast<std::uint8_t>(
-            std::max(28, static_cast<int>(attempt_quality) - 8));
+        // Step down harder when far above budget so dense 720p captures fit
+        // within the 65,492-byte authenticated transport limit quickly.
+        const bool steep_drop =
+            candidate.bytes.size() > maximum_bytes * 2 && width > 320;
+        const auto next_width = static_cast<std::uint16_t>(
+            std::max(160, steep_drop ? width * 2 / 3 : width * 4 / 5));
+        const auto next_height = static_cast<std::uint16_t>(
+            std::max(90, steep_drop ? height * 2 / 3 : height * 4 / 5));
+        const auto next_quality = static_cast<std::uint8_t>(std::max(
+            20, static_cast<int>(attempt_quality) - (steep_drop ? 10 : 8)));
+        if (next_width == width && next_height == height &&
+            next_quality == attempt_quality) {
+            break;
+        }
+        width = next_width;
+        height = next_height;
+        attempt_quality = next_quality;
     }
     set_error(error, "snapshot could not fit the transport limit");
     return false;

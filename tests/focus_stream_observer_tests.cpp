@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <limits>
 
@@ -343,5 +344,64 @@ int main() {
     verify_production_stale_completion_and_target_switch();
     verify_production_watchdog_and_stop_restart();
     verify_production_stop_clears_live_evidence();
+    using DecodeQueue = nstu::ui::LatestGenerationDecodeQueue<int>;
+    {
+        // Pending generations collapse to the latest payload for each client.
+        DecodeQueue queue;
+        assert(queue.submit_if_newer({42, 1, 480, 270, 10}));
+        assert(queue.submit_if_newer({42, 2, 480, 270, 20}));
+        assert(queue.submit_if_newer({42, 3, 1280, 720, 30}));
+        assert(!queue.submit_if_newer({42, 2, 480, 270, 99}));
+        assert(!queue.submit_if_newer({42, 3, 480, 270, 99}));
+        const auto job = queue.pop_next(false);
+        assert(job && job->client_id == 42 && job->generation == 3);
+        assert(job->width == 1280 && job->height == 720 && job->payload == 30);
+        assert(!queue.pop_next(false));
+        // Popping must not forget the last submitted generation.
+        assert(!queue.submit_if_newer({42, 2, 480, 270, 99}));
+        assert(!queue.submit_if_newer({42, 3, 480, 270, 99}));
+        assert(!queue.pop_next(false));
+        assert(queue.submit_if_newer({42, 4, 480, 270, 40}));
+        const auto newer = queue.pop_next(false);
+        assert(newer && newer->generation == 4);
+    }
+    {
+        // Replacing a pending client must preserve its place in the FIFO.
+        DecodeQueue queue;
+        assert(queue.submit_if_newer({1, 1, 480, 270, 10}));
+        assert(queue.submit_if_newer({2, 1, 480, 270, 20}));
+        assert(queue.submit_if_newer({1, 2, 480, 270, 30}));
+        const auto first = queue.pop_next(false);
+        const auto second = queue.pop_next(false);
+        assert(first && first->client_id == 1 && first->generation == 2);
+        assert(first->payload == 30);
+        assert(second && second->client_id == 2 && second->generation == 1);
+        assert(!queue.pop_next(false));
+    }
+    {
+        DecodeQueue queue;
+        std::promise<void> entered;
+        auto started = entered.get_future();
+        auto waiting = std::async(std::launch::async, [&] {
+            entered.set_value();
+            return queue.pop_next(true);
+        });
+        started.wait();
+        assert(waiting.wait_for(20ms) == std::future_status::timeout);
+        queue.stop();
+        assert(waiting.wait_for(1s) == std::future_status::ready);
+        assert(!waiting.get());
+        assert(queue.stopped());
+        assert(!queue.pop_next(true));
+        assert(!queue.submit_if_newer({1, 1, 480, 270, 10}));
+    }
+    {
+        DecodeQueue queue;
+        assert(queue.submit_if_newer({1, 1, 480, 270, 10}));
+        queue.stop();
+        assert(!queue.pop_next(true));
+        assert(!queue.pop_next(false));
+    }
     std::cout << "Focus request, ownership, delivery, freshness and FPS observations: PASS\n";
+    return 0;
 }

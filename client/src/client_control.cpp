@@ -1,5 +1,6 @@
 #include "nstu/client_control.hpp"
 
+#include "nstu/control_messages.hpp"
 #include "nstu/multicast.hpp"
 
 #include <algorithm>
@@ -276,10 +277,16 @@ bool run_client_control_session(
             next_status = now + std::chrono::seconds(2);
         }
         if (outbound_provider) {
-            for (int sent = 0; sent < 4; ++sent) {
+            for (int sent = 0; sent < 64; ++sent) {
                 auto outbound = outbound_provider();
                 if (!outbound) {
                     break;
+                }
+                if (outbound->type == protocol::CommandType::snapshot_frame &&
+                    outbound->payload.size() >
+                        control::kMaximumSnapshotTransportJpegBytes +
+                            control::kSnapshotFrameHeaderBytes) {
+                    continue;
                 }
                 if (outbound->type == protocol::CommandType::exam_telemetry_batch) {
                     const auto deadline = now + std::chrono::milliseconds(500);
@@ -299,7 +306,9 @@ bool run_client_control_session(
             }
         }
         std::string wait_error;
-        if (!channel.wait_readable(100, &wait_error)) {
+        bool woken = false;
+        if (!channel.wait_readable_or_wake(
+                100, connection_options.outbound_wake_event, &woken, &wait_error)) {
             if (!wait_error.empty()) {
                 if (error != nullptr) {
                     *error = wait_error;

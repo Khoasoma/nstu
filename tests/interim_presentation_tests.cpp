@@ -1,4 +1,9 @@
 #include "../server/app/interim_presentation.hpp"
+#include "../server/app/server_diagnostics.hpp"
+#ifdef NSTU_REMOTE_WINDOW_GRAPHICS_TESTING
+#define NSTU_ENABLE_REMOTE_WINDOW_HOST
+#endif
+#include "../server/app/remote_window.hpp"
 
 #include <algorithm>
 #include <array>
@@ -7,7 +12,226 @@
 #include <iostream>
 #include <windows.h>
 
+#ifdef NSTU_REMOTE_WINDOW_GRAPHICS_TESTING
+namespace nstu::server_app {
+
+struct RemoteControlWindowGraphicsTest {
+    static void run() {
+        using Microsoft::WRL::ComPtr;
+        assert(remote_device_loss_hresult(DXGI_ERROR_DEVICE_REMOVED));
+        assert(remote_device_loss_hresult(DXGI_ERROR_DEVICE_RESET));
+        assert(remote_device_loss_hresult(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+        assert(!remote_device_loss_hresult(DXGI_ERROR_INVALID_CALL));
+        assert(!remote_device_loss_hresult(S_OK));
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> context;
+        assert(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP,
+            nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)));
+        ComPtr<ID3D11Device> replacement;
+        ComPtr<ID3D11DeviceContext> replacement_context;
+        assert(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP,
+            nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &replacement, nullptr,
+            &replacement_context)));
+        RemoteControlWindow host;
+        host.diagnostic_ = [](const char*, const char*, const std::string&) {};
+        host.window_ = CreateWindowW(L"STATIC", L"NSTU graphics regression",
+            WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        assert(host.window_ != nullptr);
+        assert(host.bind_graphics_resources(device.Get(), context.Get()));
+        assert(host.swap_chain_ && host.render_target_ && host.vertex_shader_ &&
+               host.pixel_shader_ && host.sampler_ && host.sampler_point_);
+        assert(SUCCEEDED(host.render(nullptr, 0, 0, false)));
+        ComPtr<ID3D11RenderTargetView> bound;
+        context->OMGetRenderTargets(1, &bound, nullptr);
+        assert(!bound);
+        for (const auto size : {std::array<UINT, 2>{320, 240}, {640, 480}, {800, 600}}) {
+            // Also cover WM_SIZE arriving while another draw still has the RTV bound.
+            context->OMSetRenderTargets(1, host.render_target_.GetAddressOf(), nullptr);
+            assert(host.handle_message(host.window_, WM_SIZE, SIZE_RESTORED,
+                                       MAKELPARAM(size[0], size[1])) == 0);
+            assert(host.render_target_);
+            ComPtr<ID3D11Texture2D> buffer;
+            assert(SUCCEEDED(host.swap_chain_->GetBuffer(0, IID_PPV_ARGS(&buffer))));
+            D3D11_TEXTURE2D_DESC description{};
+            buffer->GetDesc(&description);
+            assert(description.Width == size[0] && description.Height == size[1]);
+            assert(SUCCEEDED(host.render(nullptr, 0, 0, false)));
+        }
+        const auto* original_target = host.render_target_.Get();
+        assert(host.handle_message(host.window_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(0, 480)) == 0);
+        assert(host.render_target_.Get() == original_target);
+        assert(host.handle_message(host.window_, WM_SIZE, SIZE_MINIMIZED, MAKELPARAM(0, 0)) == 0);
+        assert(host.render_target_.Get() == original_target);
+        context->VSSetShader(host.vertex_shader_.Get(), nullptr, 0);
+        context->PSSetShader(host.pixel_shader_.Get(), nullptr, 0);
+        context->PSSetSamplers(0, 1, host.sampler_.GetAddressOf());
+        assert(host.bind_graphics_resources(replacement.Get(), replacement_context.Get()));
+        ComPtr<ID3D11Device> shader_device;
+        host.vertex_shader_->GetDevice(&shader_device);
+        assert(shader_device.Get() == replacement.Get());
+        ComPtr<ID3D11Device> swap_device;
+        assert(SUCCEEDED(host.swap_chain_->GetDevice(IID_PPV_ARGS(&swap_device))));
+        assert(swap_device.Get() == replacement.Get());
+        ComPtr<ID3D11VertexShader> old_vertex;
+        ComPtr<ID3D11PixelShader> old_pixel;
+        ComPtr<ID3D11SamplerState> old_sampler;
+        context->VSGetShader(&old_vertex, nullptr, nullptr);
+        context->PSGetShader(&old_pixel, nullptr, nullptr);
+        context->PSGetSamplers(0, 1, &old_sampler);
+        assert(!old_vertex && !old_pixel && !old_sampler);
+        assert(SUCCEEDED(host.render(nullptr, 0, 0, false)));
+        host.reset_graphics_resources();
+        assert(!host.render_target_ && !host.swap_chain_ && !host.vertex_shader_ &&
+               !host.pixel_shader_ && !host.sampler_ && !host.sampler_point_);
+        assert(host.device_ == nullptr && host.context_ == nullptr);
+        host.reset_graphics_resources();
+        assert(host.bind_graphics_resources(replacement.Get(), replacement_context.Get()));
+        assert(SUCCEEDED(host.render(nullptr, 0, 0, false)));
+        host.reset_graphics_resources();
+        assert(DestroyWindow(host.window_));
+        host.window_ = nullptr;
+    }
+};
+
+} // namespace nstu::server_app
+#endif
+
 namespace {
+
+void diagnostic_hresult_codes_and_text_preserve_32_bit_values() {
+    using namespace nstu::server_app;
+    for (const std::uint32_t code : {0x887A0005u, 0x887A0007u, 0x887A0006u, 0x887A0020u}) {
+        assert(is_device_loss_hresult_code(code));
+    }
+    assert(!is_device_loss_hresult_code(0x80004005u)); // E_FAIL
+    assert(!is_device_loss_hresult_code(0u)); // S_OK
+    assert(!is_device_loss_hresult_code(0x887A0001u)); // DXGI_ERROR_INVALID_CALL
+    assert(hresult_text(0L) == "0x0");
+    assert(hresult_text(1L) == "0x1");
+    assert(hresult_text(-2147467259L) == "0x80004005");
+    assert(hresult_text(-2005270523L) == "0x887A0005");
+    assert(hresult_text(-1L) == "0xFFFFFFFF");
+}
+
+void diagnostic_vendor_names_and_report_defaults_are_stable() {
+    using namespace nstu::server_app;
+    assert(std::string_view(graphics_vendor_name(0x10DEu)) == "NVIDIA");
+    assert(std::string_view(graphics_vendor_name(0x1002u)) == "AMD");
+    assert(std::string_view(graphics_vendor_name(0x8086u)) == "Intel");
+    assert(std::string_view(graphics_vendor_name(0x1414u)) == "Microsoft");
+    assert(std::string_view(graphics_vendor_name(0x1234u)) == "Unknown");
+    assert(std::string_view(graphics_vendor_name(0u)) == "Unknown");
+    assert(report_value_or_unknown("") == "Unknown");
+    assert(report_value_or_unknown("Hardware") == "Hardware");
+    assert(report_value_or_unknown(" ") == " ");
+}
+
+void diagnostic_client_buckets_preserve_every_boundary() {
+    using nstu::server_app::client_count_bucket;
+    assert(client_count_bucket(0) == "0");
+    assert(client_count_bucket(1) == "1-10");
+    assert(client_count_bucket(10) == "1-10");
+    assert(client_count_bucket(11) == "11-25");
+    assert(client_count_bucket(25) == "11-25");
+    assert(client_count_bucket(26) == "26-50");
+    assert(client_count_bucket(50) == "26-50");
+    assert(client_count_bucket(51) == "51+");
+    assert(client_count_bucket(200) == "51+");
+}
+
+void pairing_code_grouping_preserves_leading_zeroes_and_passthrough() {
+    using nstu::server_app::format_grouped_sas_code;
+    assert(format_grouped_sas_code("048213") == "048 213");
+    assert(format_grouped_sas_code("123456") == "123 456");
+    assert(format_grouped_sas_code("12345") == "12345");
+    assert(format_grouped_sas_code("1234567") == "1234567");
+    assert(format_grouped_sas_code("").empty());
+    assert(format_grouped_sas_code("abcdef") == "abc def");
+}
+
+void bounded_copy_terminates_exact_fit_truncation_and_empty_values() {
+    using nstu::server_app::copy_bounded_cstr;
+    std::array<char, 4> dest{'x', 'x', 'x', 'x'};
+    copy_bounded_cstr(dest.data(), dest.size(), "abc");
+    assert(std::string_view(dest.data()) == "abc" && dest.back() == '\0');
+    copy_bounded_cstr(dest.data(), dest.size(), "abcdef");
+    assert(std::string_view(dest.data()) == "abc" && dest.back() == '\0');
+    copy_bounded_cstr(dest.data(), dest.size(), std::string_view{});
+    assert(dest.front() == '\0');
+    dest.front() = 'x';
+    copy_bounded_cstr(dest.data(), 0, "abc");
+    assert(dest.front() == 'x');
+    copy_bounded_cstr(dest.data(), 1, "abc");
+    assert(dest.front() == '\0' && dest[1] == 'b');
+    copy_bounded_cstr(nullptr, 0, "abc");
+    copy_bounded_cstr(nullptr, 4, "abc");
+    const std::array<char, 3> unterminated{'a', 'b', 'c'};
+    copy_bounded_cstr(dest.data(), dest.size(),
+                      std::string_view(unterminated.data(), unterminated.size()));
+    assert(std::string_view(dest.data()) == "abc" && dest.back() == '\0');
+}
+
+void remote_letterbox_preserves_aspect_and_centers_the_image() {
+    using nstu::server_app::compute_remote_letterbox_rect;
+    constexpr auto wide = compute_remote_letterbox_rect(1600.0f, 720.0f, 1280u, 720u);
+    static_assert(wide.x == 160.0f && wide.y == 0.0f &&
+                  wide.w == 1280.0f && wide.h == 720.0f);
+    constexpr auto tall = compute_remote_letterbox_rect(1280.0f, 1000.0f, 1280u, 720u);
+    static_assert(tall.x == 0.0f && tall.y == 140.0f &&
+                  tall.w == 1280.0f && tall.h == 720.0f);
+    constexpr auto exact = compute_remote_letterbox_rect(1920.0f, 1080.0f, 1280u, 720u);
+    static_assert(exact.x == 0.0f && exact.y == 0.0f &&
+                  exact.w == 1920.0f && exact.h == 1080.0f);
+    for (const auto texture : {std::array<std::uint32_t, 2>{0u, 720u},
+                               std::array<std::uint32_t, 2>{1280u, 0u},
+                               std::array<std::uint32_t, 2>{0u, 0u}}) {
+        const auto fallback = compute_remote_letterbox_rect(800.0f, 600.0f, texture[0], texture[1]);
+        assert(fallback.x == 0.0f && fallback.y == 0.0f);
+        assert(fallback.w == 800.0f && fallback.h == 600.0f);
+    }
+}
+
+void remote_upscale_filter_changes_only_above_native_dimensions() {
+    using nstu::server_app::should_use_point_upscale_filter;
+    static_assert(!should_use_point_upscale_filter({0.0f, 0.0f, 640.0f, 360.0f}, 1280u, 720u));
+    static_assert(!should_use_point_upscale_filter({0.0f, 0.0f, 1280.0f, 720.0f}, 1280u, 720u));
+    static_assert(should_use_point_upscale_filter({0.0f, 0.0f, 1920.0f, 1080.0f}, 1280u, 720u));
+    static_assert(should_use_point_upscale_filter({0.0f, 0.0f, 1281.0f, 720.0f}, 1280u, 720u));
+    static_assert(should_use_point_upscale_filter({0.0f, 0.0f, 1280.0f, 721.0f}, 1280u, 720u));
+    static_assert(!should_use_point_upscale_filter({0.0f, 0.0f, 1920.0f, 1080.0f}, 0u, 720u));
+    static_assert(!should_use_point_upscale_filter({0.0f, 0.0f, 1920.0f, 1080.0f}, 1280u, 0u));
+}
+
+void remote_mouse_rejects_bars_and_clamps_captured_drags_and_releases() {
+    using namespace nstu::server_app;
+    constexpr RemoteImageRect rect{100.0f, 50.0f, 400.0f, 200.0f};
+    for (const auto point : {std::array<int, 2>{99, 150}, {501, 150}, {300, 49}, {300, 251}}) {
+        assert(!map_remote_window_mouse(point[0], point[1], rect, false, false));
+    }
+    const auto center = map_remote_window_mouse(300, 150, rect, false, false);
+    assert(center && center->norm_x == 32767 && center->norm_y == 32767);
+    const auto quarter = map_remote_window_mouse(200, 200, rect, false, false);
+    assert(quarter && quarter->norm_x == 16383 && quarter->norm_y == 49151);
+    const auto top_left = map_remote_window_mouse(100, 50, rect, false, false);
+    assert(top_left && top_left->norm_x == 0 && top_left->norm_y == 0);
+    const auto bottom_right = map_remote_window_mouse(500, 250, rect, false, false);
+    assert(bottom_right && bottom_right->norm_x == 65535 && bottom_right->norm_y == 65535);
+    for (const bool captured : {false, true}) {
+        for (const bool releasing : {false, true}) {
+            if (!captured && !releasing) continue;
+            const auto before = map_remote_window_mouse(-300, -500, rect, captured, releasing);
+            assert(before && before->norm_x == 0 && before->norm_y == 0);
+            const auto after = map_remote_window_mouse(900, 800, rect, captured, releasing);
+            assert(after && after->norm_x == 65535 && after->norm_y == 65535);
+            const auto drag = map_remote_window_mouse(-300, 150, rect, captured, releasing);
+            assert(drag && drag->norm_x == 0 && drag->norm_y == 32767);
+        }
+    }
+    assert(!map_remote_window_mouse(0, 0, {}, true, true));
+    assert(!map_remote_window_mouse(0, 0, {0.0f, 0.0f, -1.0f, 200.0f}, true, true));
+    assert(!map_remote_window_mouse(0, 0, {0.0f, 0.0f, 400.0f, 0.0f}, true, true));
+}
 
 void approved_native_metrics_replace_the_interim_values() {
     assert(nstu::ui::typography::page_title == 20.0f);
@@ -268,6 +492,18 @@ void teacher_reading_sizes_fit_real_vietnamese_fonts() {
             assert(ImGui::GetItemRectSize().y + 0.01f >=
                 nstu::ui::layout::navigation_frame(dpi, preset, ImGui::GetFrameHeight(), true));
             assert(ImGui::CalcTextSize("Cuộc thi").x < available - ImGui::GetItemRectSize().y);
+            for (const auto* label : {"Load on ALL Online Computers###wrapped-en",
+                    "Thu thập chẩn đoán đã lọc riêng tư trên máy###wrapped-vi"}) {
+                const float left = ImGui::GetCursorScreenPos().x;
+                const float width = ImGui::GetContentRegionAvail().x;
+                const ImGuiID identity = ImGui::GetID(label);
+                nstu::ui::wrapped_button(label);
+                assert(ImGui::GetItemID() == identity);
+                assert(ImGui::GetItemRectMax().x <= left + width + 0.01f);
+                assert(ImGui::GetItemRectSize().y >= ImGui::GetFrameHeight());
+                if (ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f > width)
+                    assert(ImGui::GetItemRectSize().y > ImGui::GetFrameHeight());
+            }
             ImGui::End(); ImGui::Render(); ImGui::DestroyContext();
         }
     }
@@ -317,7 +553,40 @@ void compact_shell_preserves_content_at_largest_reading_size() {
     assert(nstu::ui::layout::minimum_scale(2, 1) == 2);
 }
 
+void native_dpi_and_manual_zoom_compose_without_losing_monitor_changes() {
+    using namespace nstu::ui::layout;
+    assert(effective_scale(1.0f, 1.5f) == 1.5f);
+    assert(effective_scale(2.0f, 1.5f) == 3.0f);
+    assert(effective_scale(1.0f, 1.5f) == 1.5f);
+    assert(effective_scale(2.0f, 0.75f) == 1.5f);
+    assert(minimum_scale(effective_scale(2.0f, 0.75f), 2.0f) == 2.0f);
+    assert(minimum_scale(effective_scale(2.0f, 1.5f), 2.0f) == 3.0f);
+    assert(minimum_scale(1.25f, 1.25f) == 1.25f);
+    for (const float native : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
+        for (const float manual : {0.75f, 1.0f, 1.5f, 3.0f}) {
+            const float effective = effective_scale(native, manual);
+            assert(effective == native * manual);
+            assert(minimum_scale(effective, native) >= native);
+            assert(minimum_scale(effective, native) >= effective);
+        }
+    }
+    const auto maximum = modal_maximum({500.0f, 400.0f});
+    assert(maximum.x == 460.0f && maximum.y == 360.0f);
+}
+
 int main() {
+    diagnostic_hresult_codes_and_text_preserve_32_bit_values();
+    diagnostic_vendor_names_and_report_defaults_are_stable();
+    diagnostic_client_buckets_preserve_every_boundary();
+    pairing_code_grouping_preserves_leading_zeroes_and_passthrough();
+    bounded_copy_terminates_exact_fit_truncation_and_empty_values();
+#ifdef NSTU_REMOTE_WINDOW_GRAPHICS_TESTING
+    nstu::server_app::RemoteControlWindowGraphicsTest::run();
+#endif
+    remote_letterbox_preserves_aspect_and_centers_the_image();
+    remote_upscale_filter_changes_only_above_native_dimensions();
+    remote_mouse_rejects_bars_and_clamps_captured_drags_and_releases();
+    native_dpi_and_manual_zoom_compose_without_losing_monitor_changes();
     approved_native_metrics_replace_the_interim_values();
     every_native_role_projects_the_approved_palette();
     repeated_theme_swaps_preserve_absolute_geometry();

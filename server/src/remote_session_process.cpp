@@ -354,21 +354,66 @@ struct RemoteSessionProcess::Impl {
 
     void run(RemoteSessionTarget target, StartAuthorization authorization) {
         std::string diagnostic;
-        if (!run_preflight(target, &diagnostic)) {
+        if (!authorization(target.client_id, &diagnostic)) {
             set_state(RemoteSessionState::failed,
-                      RemoteSessionStopReason::preflight_failed,
+                      RemoteSessionStopReason::launch_failed,
+                      diagnostic.empty() ? "remote-session start was denied"
+                                         : std::move(diagnostic));
+            return;
+        }
+        bool stopped = false;
+        RemoteSessionStopReason requested = RemoteSessionStopReason::explicit_stop;
+        {
+            std::scoped_lock lock(mutex);
+            stopped = stop_requested;
+            requested = stop_reason;
+        }
+        if (stopped) {
+            set_state(RemoteSessionState::failed, requested);
+            return;
+        }
+        if (config.host_port != 0) {
+            nstu::net::WinsockRuntime winsock;
+            nstu::net::TcpSocket socket;
+            const auto host = utf8(target.numeric_host);
+            bool connected = false;
+            if (!winsock.ready()) {
+                diagnostic = "remote-session Winsock initialization failed";
+            } else if (host.empty()) {
+                diagnostic = "remote-session target host is empty";
+            } else {
+                connected = socket.connect_with_timeout(
+                    host, config.host_port,
+                    static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                        config.preflight_timeout.count(), 1, UINT32_MAX)),
+                    &diagnostic);
+            }
+            if (!connected) {
+                RemoteSessionStopReason reason =
+                    RemoteSessionStopReason::preflight_failed;
+                {
+                    std::scoped_lock lock(mutex);
+                    if (stop_requested) reason = stop_reason;
+                }
+                set_state(RemoteSessionState::failed, reason,
+                          std::move(diagnostic));
+                return;
+            }
+        }
+        if (!run_preflight(target, &diagnostic)) {
+            RemoteSessionStopReason reason =
+                RemoteSessionStopReason::preflight_failed;
+            {
+                std::scoped_lock lock(mutex);
+                if (stop_requested) reason = stop_reason;
+            }
+            set_state(RemoteSessionState::failed,
+                      reason,
                       std::move(diagnostic));
             return;
         }
         set_state(RemoteSessionState::launching,
                   RemoteSessionStopReason::launch_failed);
-        if (!authorization(target.client_id, &diagnostic)) {
-            set_state(RemoteSessionState::failed,
-                      RemoteSessionStopReason::preflight_failed,
-                      diagnostic.empty() ? "remote-session start was denied"
-                                         : std::move(diagnostic));
-            return;
-        }
         Handle local_job(CreateJobObjectW(nullptr, nullptr));
         if (!local_job) {
             set_state(RemoteSessionState::failed,
@@ -490,17 +535,6 @@ bool RemoteSessionProcess::start(RemoteSessionTarget target,
     if (target.client_id == 0 || !valid_numeric_host(target.numeric_host)) {
         set_error(error, "remote-session target is invalid");
         return false;
-    }
-    if (impl_->config.host_port != 0) {
-        nstu::net::WinsockRuntime winsock;
-        nstu::net::TcpSocket socket;
-        const auto host = utf8(target.numeric_host);
-        if (!winsock.ready() || host.empty() ||
-            !socket.connect_with_timeout(
-                host, impl_->config.host_port,
-                static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-                    impl_->config.preflight_timeout.count(), 1, UINT32_MAX)),
-                error)) return false;
     }
     {
         std::scoped_lock lock(impl_->mutex);

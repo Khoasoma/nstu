@@ -1,3 +1,7 @@
+// Keep authentication rendezvous hooks local to this test executable.
+#define NSTU_CONTROL_PLANE_AUTH_TESTING
+#include "../server/src/control_plane.cpp"
+
 #include "nstu/control_channel.hpp"
 #include "nstu/control_messages.hpp"
 #include "nstu/control_plane.hpp"
@@ -6,8 +10,10 @@
 
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -40,11 +46,358 @@ bool wait_until(Predicate predicate) {
     return false;
 }
 
+bool receive_exact(nstu::net::TcpSocket& socket, std::span<std::byte> bytes) {
+    while (!bytes.empty()) {
+        const int received = socket.receive(bytes, nullptr);
+        if (received <= 0) return false;
+        bytes = bytes.subspan(static_cast<std::size_t>(received));
+    }
+    return true;
+}
+
+void send_frame(nstu::net::TcpSocket& socket, nstu::protocol::CommandType type,
+                std::span<const std::byte> payload) {
+    const nstu::protocol::CommandEnvelope envelope{
+        .version = nstu::protocol::kCommandVersion,
+        .type = type,
+        .payload_bytes = static_cast<std::uint32_t>(payload.size()),
+        .request_id = 91,
+    };
+    const auto wire = nstu::protocol::encode_tcp_frame(envelope, payload);
+    assert(socket.send_all(wire, nullptr) == static_cast<int>(wire.size()));
+}
+
+std::optional<nstu::protocol::TcpFrame> receive_frame(
+    nstu::net::TcpSocket& socket) {
+    std::array<std::byte, 4> prefix{};
+    assert(socket.wait_readable(5000));
+    if (!receive_exact(socket, prefix)) return std::nullopt;
+    std::uint32_t size = 0;
+    for (std::size_t index = 0; index < prefix.size(); ++index) {
+        size |= std::to_integer<std::uint32_t>(prefix[index]) << (index * 8u);
+    }
+    assert(size >= nstu::protocol::kCommandHeaderBytes);
+    assert(size <= nstu::protocol::kCommandHeaderBytes +
+                       nstu::protocol::kMaxCommandPayload);
+    std::vector<std::byte> wire(prefix.begin(), prefix.end());
+    wire.resize(prefix.size() + size);
+    assert(receive_exact(socket, std::span(wire).subspan(prefix.size())));
+    nstu::protocol::TcpFrameParser parser;
+    std::vector<nstu::protocol::TcpFrame> frames;
+    assert(parser.feed(wire, frames));
+    assert(frames.size() == 1);
+    return std::move(frames.front());
+}
+
+std::uint64_t unix_now() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+nstu::net::TcpSocket connect_socket(
+    const nstu::server::ServerControlPlane& plane) {
+    nstu::net::TcpSocket socket;
+    assert(socket.connect("127.0.0.1", plane.local_port(), nullptr));
+    assert(socket.set_io_timeouts(5000, 5000, nullptr));
+    return socket;
+}
+
+std::optional<nstu::control::AuthenticatedControlChannel> authenticate(
+    const nstu::server::ServerControlPlane& plane,
+    const nstu::security::ClientId& id, std::uint32_t key_id,
+    std::span<const std::byte> key) {
+    auto socket = connect_socket(plane);
+    auto session = nstu::control::client_handshake(
+        socket, id, key_id, key, unix_now());
+    if (!session) return std::nullopt;
+    return nstu::control::AuthenticatedControlChannel(
+        std::move(socket), std::move(*session));
+}
+
+struct ManualHandshake {
+    nstu::net::TcpSocket socket;
+    nstu::security::AuthHello hello;
+    nstu::security::AuthChallenge challenge;
+
+    ManualHandshake(const nstu::server::ServerControlPlane& plane,
+                    const nstu::security::ClientId& id)
+        : socket(connect_socket(plane)) {
+        hello.client_id = id;
+        hello.key_id = 1;
+        hello.unix_time_seconds = unix_now();
+        assert(nstu::security::generate_random(hello.client_nonce));
+        nstu::protocol::ConnectionPreamble preamble;
+        preamble.role = nstu::protocol::ConnectionRole::client;
+        preamble.identity = id;
+        preamble.key_id = 1;
+        const auto wire = nstu::protocol::encode_connection_preamble(preamble);
+        assert(socket.send_all(wire, nullptr) == static_cast<int>(wire.size()));
+        send_frame(socket, nstu::protocol::CommandType::auth_hello,
+                   nstu::security::encode_auth_hello(hello));
+        std::array<std::byte, nstu::protocol::kConnectionPreambleBytes> reply{};
+        assert(receive_exact(socket, reply));
+        assert(nstu::protocol::decode_connection_preamble(reply));
+        const auto frame = receive_frame(socket);
+        assert(frame && frame->envelope.type ==
+                            nstu::protocol::CommandType::auth_challenge);
+        const auto decoded = nstu::security::decode_auth_challenge(frame->payload);
+        assert(decoded);
+        challenge = *decoded;
+    }
+
+    void prove(std::span<const std::byte> key) {
+        auto proof = nstu::security::compute_client_proof(key, hello, challenge);
+        assert(proof);
+        send_frame(socket, nstu::protocol::CommandType::auth_proof, *proof);
+        nstu::security::secure_zero(*proof);
+    }
+};
+
+enum class KeyChange { revoke, rotate, replace };
+
+void change_key(nstu::security::KeyStore& store, KeyChange change,
+                const nstu::security::ClientId& id,
+                std::span<const std::byte> replacement) {
+    if (change == KeyChange::revoke) {
+        assert(store.revoke(id, 1));
+    } else if (change == KeyChange::rotate) {
+        assert(store.rotate(id, replacement) == 2);
+    } else {
+        const nstu::security::KeyRecord record{
+            .client_id = id, .key_id = 1,
+            .key = {replacement.begin(), replacement.end()},
+        };
+        assert(store.replace(std::span(&record, 1)));
+    }
+}
+
+void test_key_change_before_proof() {
+    for (const auto change : {KeyChange::revoke, KeyChange::rotate,
+                              KeyChange::replace}) {
+        const auto id = client_id();
+        auto key = client_key();
+        auto replacement = key;
+        replacement[0] ^= std::byte{1};
+        nstu::security::KeyStore store;
+        assert(store.enroll(id, 1, key));
+        nstu::server::ClientRegistry registry;
+        nstu::server::ServerControlPlane plane(registry, store);
+        nstu::server::ServerControlPlaneConfig config;
+        config.port = 0;
+        assert(plane.start(std::move(config)));
+        ManualHandshake client(plane, id);
+        change_key(store, change, id, replacement);
+        client.prove(key);
+        // EOF/reset is required: neither auth_accept nor a timeout is success.
+        std::array<std::byte, 1> response{};
+        assert(client.socket.wait_readable(5000));
+        assert(client.socket.receive(response, nullptr) <= 0);
+        assert(plane.authenticated_client_count() == 0);
+        assert(registry.snapshot().empty());
+        plane.stop();
+        nstu::security::secure_zero(key);
+        nstu::security::secure_zero(replacement);
+    }
+}
+
+void test_stop_exam_disconnect_during_send_completes() {
+    const auto id = client_id();
+    auto key = client_key();
+    nstu::security::KeyStore store;
+    assert(store.enroll(id, 1, key));
+    nstu::server::ClientRegistry registry;
+    nstu::server::ServerControlPlane plane(registry, store);
+    nstu::server::ServerControlPlaneConfig config;
+    config.port = 0;
+    assert(plane.start(std::move(config)));
+    auto channel = authenticate(plane, id, 1, key);
+    assert(channel);
+    assert(wait_until([&] { return plane.authenticated_client_count() == 1; }));
+    const auto records = registry.snapshot();
+    assert(records.size() == 1);
+    const auto registry_id = records[0].id;
+    // Force the same synchronous disconnect callback as a failed WSASend post.
+    bool send_entered = false;
+    nstu::server::set_authenticated_send_hook_for_testing([&](auto type, auto disconnect) {
+        assert(type == nstu::protocol::CommandType::exam_stop);
+        send_entered = true;
+        disconnect();
+        channel->close();
+    });
+    std::atomic_bool completed{false};
+    bool stopped = true;
+    std::string error;
+    std::thread stopper([&] {
+        stopped = plane.stop_exam(registry_id, &error);
+        completed.store(true);
+    });
+    assert(wait_until([&] { return completed.load(); }));
+    stopper.join();
+    nstu::server::set_authenticated_send_hook_for_testing({});
+    assert(send_entered);
+    assert(!stopped && !error.empty());
+    assert(plane.authenticated_client_count() == 0);
+    plane.stop();
+    nstu::security::secure_zero(key);
+}
+
+void test_key_change_before_publication() {
+    for (const auto change : {KeyChange::revoke, KeyChange::rotate,
+                              KeyChange::replace}) {
+        const auto id = client_id();
+        auto key = client_key();
+        auto replacement = key;
+        replacement[0] ^= std::byte{1};
+        nstu::security::KeyStore store;
+        assert(store.enroll(id, 1, key));
+        nstu::server::ClientRegistry registry;
+        nstu::server::ServerControlPlane plane(registry, store);
+        nstu::server::ServerControlPlaneConfig config;
+        config.port = 0;
+        assert(plane.start(std::move(config)));
+        ManualHandshake stale(plane, id);
+        std::mutex mutex;
+        std::condition_variable condition;
+        bool entered = false;
+        bool released = false;
+        bool completed = false;
+        nstu::server::set_auth_publication_hook_for_testing(
+            [&](bool before, nstu::net::ConnectionId, std::function<void()>) {
+                std::unique_lock lock(mutex);
+                if (before) {
+                    entered = true;
+                    condition.notify_all();
+                    assert(condition.wait_for(lock, std::chrono::seconds(5),
+                                              [&] { return released; }));
+                } else {
+                    completed = true;
+                    condition.notify_all();
+                }
+            });
+        stale.prove(key);
+        {
+            std::unique_lock lock(mutex);
+            assert(condition.wait_for(lock, std::chrono::seconds(5),
+                                      [&] { return entered; }));
+        }
+        nstu::server::set_auth_publication_hook_for_testing({});
+        const auto accepted = receive_frame(stale.socket);
+        assert(accepted && accepted->envelope.type ==
+                               nstu::protocol::CommandType::auth_accept);
+        change_key(store, change, id, replacement);
+        const std::uint32_t next_id = change == KeyChange::replace ? 1u : 2u;
+        if (change == KeyChange::revoke) {
+            assert(store.enroll(id, next_id, replacement));
+        }
+        auto current = authenticate(plane, id, next_id, replacement);
+        assert(current);
+        nstu::control::ClientStatusReport status;
+        status.hostname = "CURRENT-KEY-OWNER";
+        assert(current->send(nstu::protocol::CommandType::status_report, 1,
+                             nstu::control::encode_status_report(status)));
+        assert(wait_until([&] {
+            const auto records = registry.snapshot();
+            return records.size() == 1 && records[0].hostname == status.hostname;
+        }));
+        {
+            std::unique_lock lock(mutex);
+            released = true;
+            condition.notify_all();
+            assert(condition.wait_for(lock, std::chrono::seconds(5),
+                                      [&] { return completed; }));
+        }
+        assert(!receive_frame(stale.socket));
+        assert(plane.authenticated_client_count() == 1);
+        const auto records = registry.snapshot();
+        assert(records.size() == 1 && records[0].hostname == status.hostname);
+        assert(plane.set_locked(records[0].id, true));
+        const auto command = current->receive();
+        assert(command && command->envelope.type == nstu::protocol::CommandType::lock);
+        plane.stop();
+        nstu::security::secure_zero(key);
+        nstu::security::secure_zero(replacement);
+    }
+}
+
+void test_repairing_disconnects_old_key() {
+    constexpr auto uuid = "6F2C41A8-1B7D-4E55-9C03-8A1F27D0B4E6";
+    const auto id = nstu::pairing::client_id_from_uuid(uuid);
+    assert(id);
+    auto key = client_key();
+    nstu::security::KeyStore store;
+    assert(store.enroll(*id, 1, key));
+    nstu::server::ClientRegistry registry;
+    nstu::server::ServerControlPlane plane(registry, store);
+    nstu::server::ServerControlPlaneConfig config;
+    config.port = 0;
+    assert(plane.start(std::move(config)));
+    auto old = authenticate(plane, *id, 1, key);
+    assert(old);
+    assert(wait_until([&] { return plane.authenticated_client_count() == 1; }));
+    ManualHandshake pending(plane, *id);
+    plane.set_pairing_window(true);
+    auto ephemeral = nstu::pairing::EphemeralKeyPair::generate();
+    assert(ephemeral);
+    nstu::pairing::PairingHello hello;
+    hello.agreement = ephemeral->agreement();
+    hello.client_uuid = uuid;
+    hello.client_hostname = "REIMAGED-PC";
+    const auto public_key = ephemeral->public_key();
+    hello.client_public_key.assign(public_key.begin(), public_key.end());
+    assert(nstu::security::generate_random(hello.client_nonce));
+    auto pairing_socket = connect_socket(plane);
+    send_frame(pairing_socket, nstu::protocol::CommandType::pairing_hello,
+               nstu::pairing::encode_pairing_hello(hello));
+    const auto offered = receive_frame(pairing_socket);
+    assert(offered && offered->envelope.type == nstu::protocol::CommandType::pairing_offer);
+    const auto offer = nstu::pairing::decode_pairing_offer(offered->payload);
+    assert(offer);
+    const auto transcript = nstu::pairing::make_transcript(hello, *offer);
+    auto shared = ephemeral->agree(offer->server_public_key);
+    assert(transcript && shared);
+    auto secrets = nstu::pairing::derive_pairing_secrets(*shared, *transcript);
+    nstu::security::secure_zero(*shared);
+    assert(secrets);
+    auto tag = nstu::pairing::confirmation_tag(
+        *secrets, *transcript, nstu::pairing::ConfirmationRole::client);
+    assert(tag);
+    send_frame(pairing_socket, nstu::protocol::CommandType::pairing_confirm,
+               nstu::pairing::encode_pairing_confirm({*tag}));
+    nstu::security::secure_zero(*tag);
+    assert(wait_until([&] { return plane.pending_pairings().size() == 1; }));
+    const auto request = plane.pending_pairings()[0];
+    assert(request.short_authentication_string == secrets->short_authentication_string);
+    assert(plane.approve_pairing(request.pairing_id));
+    const auto accepted = receive_frame(pairing_socket);
+    assert(accepted && accepted->envelope.type == nstu::protocol::CommandType::pairing_accept);
+    const auto accept = nstu::pairing::decode_pairing_accept(accepted->payload);
+    assert(accept && accept->key_id == 2);
+    assert(nstu::pairing::verify_confirmation_tag(
+        *secrets, *transcript, nstu::pairing::ConfirmationRole::server, accept->server_tag));
+    assert(wait_until([&] { return plane.authenticated_client_count() == 0; }));
+    assert(!old->receive());
+    assert(!receive_frame(pending.socket));
+    assert(!store.resolve(*id, 1));
+    assert(!authenticate(plane, *id, 1, key));
+    auto current = authenticate(plane, *id, 2, secrets->enrolled_key);
+    assert(current);
+    assert(wait_until([&] { return plane.authenticated_client_count() == 1; }));
+    plane.stop();
+    nstu::pairing::secure_zero(*secrets);
+    nstu::security::secure_zero(key);
+}
+
 } // namespace
 
 int main() {
+    nstu::server::set_exam_admission_hook_for_testing({});
     nstu::net::WinsockRuntime winsock;
     assert(winsock.ready());
+    test_key_change_before_proof();
+    test_stop_exam_disconnect_during_send_completes();
+    test_key_change_before_publication();
+    test_repairing_disconnects_old_key();
     const auto id = client_id();
     auto key = client_key();
     constexpr std::uint32_t key_id = 4;
@@ -329,6 +682,25 @@ int main() {
                snapshot[0].status == nstu::server::ClientStatus::locked;
     }));
 
+    // Invalid student chat must be ignored without dropping the connection.
+    {
+        std::uint64_t request_id = 6;
+        for (const std::string_view text : {
+                 "\xff\xfe", "\xed\xa0\x80", "bad\nline",
+                 "Xin ch\xc3\xa0o Vi\xe1\xbb\x87t Nam"}) {
+            const auto payload = std::span<const std::byte>(
+                reinterpret_cast<const std::byte*>(text.data()), text.size());
+            assert(channel.send(nstu::protocol::CommandType::client_chat,
+                                request_id++, payload, &error));
+        }
+        assert(wait_until([&] {
+            return control_plane.chat_history(registry_id).size() == 1;
+        }));
+        const auto history = control_plane.chat_history(registry_id);
+        assert(!history[0].from_teacher);
+        assert(history[0].text == "Xin ch\xc3\xa0o Vi\xe1\xbb\x87t Nam");
+    }
+
     channel.close();
     assert(wait_until([&] {
         const auto snapshot = registry.snapshot();
@@ -384,5 +756,37 @@ int main() {
     }
 
     nstu::security::secure_zero(key);
+
+    // Chat UTF-8 validation runs before looking up an authenticated client.
+    {
+        for (const std::string_view text : {
+                 "\xff\xfe", "\xed\xa0\x80", "\xc0\xaf", "\xe0\x80\xaf",
+                 "\xf0\x80\x80\xaf", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80",
+                 "\xe1\x80", "\xe1x\x80", "\x80", "bad\tline", "bad\nline",
+                 "bad\rline", "bad\x7f"}) {
+            error.clear();
+            assert(!control_plane.send_chat(registry_id, text, &error));
+            assert(!error.empty());
+            assert(error == "chat message is not valid UTF-8");
+        }
+        error.clear();
+        assert(!control_plane.send_chat(
+            registry_id, std::string_view("bad\0line", 8), &error));
+        assert(error == "chat message is not valid UTF-8");
+
+        for (const std::string& text : {
+                 std::string("Xin ch\xc3\xa0o Vi\xe1\xbb\x87t Nam"),
+                 std::string(4096, 'a'),
+                 std::string(4093, 'a') + "\xe1\xbb\x87",
+                 std::string(4092, 'a') + "\xf0\x9f\x98\x80"}) {
+            error.clear();
+            assert(!control_plane.send_chat(registry_id, text, &error));
+            assert(error == "client is not authenticated");
+        }
+        assert(!control_plane.send_chat(registry_id, {}, &error));
+        assert(error == "chat message is empty or too long");
+        assert(!control_plane.send_chat(registry_id, std::string(4097, 'a'), &error));
+        assert(error == "chat message is empty or too long");
+    }
     return 0;
 }

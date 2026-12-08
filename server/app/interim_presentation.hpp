@@ -162,8 +162,14 @@ namespace layout {
 inline constexpr float minimum_client_width = 500.0f;
 inline constexpr float minimum_client_height = 400.0f;
 inline constexpr float minimum_content_height = 160.0f;
+[[nodiscard]] constexpr float effective_scale(float native_dpi, float manual_zoom) noexcept {
+    return native_dpi * manual_zoom;
+}
 [[nodiscard]] constexpr float minimum_scale(float render, float native) noexcept {
     return render > native ? render : native;
+}
+[[nodiscard]] inline ImVec2 modal_maximum(ImVec2 work_area) noexcept {
+    return {work_area.x * 0.92f, work_area.y * 0.90f};
 }
 [[nodiscard]] constexpr bool compact(float width, float height, float dpi) noexcept {
     return width / dpi < geometry::shell_compact_breakpoint || height / dpi < 640.0f;
@@ -187,6 +193,31 @@ inline constexpr float minimum_content_height = 160.0f;
         spacing::lg * 2.0f * dpi - std::round(reading::font_size(typography::body, dpi, preset)) - spacing::sm * dpi;
 }
 } // namespace layout
+
+inline bool wrapped_button(const char* label, ImVec2 requested = {}) {
+    const auto& style = ImGui::GetStyle();
+    const float width = std::max(1.0f, std::min(ImGui::GetContentRegionAvail().x,
+        std::max(requested.x, ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2.0f)));
+    const float text_width = std::max(1.0f, width - style.FramePadding.x * 2.0f);
+    const char* end = ImGui::FindRenderedTextEnd(label);
+    std::string caption;
+    for (const char* first = label; first < end;) {
+        const char* last = ImGui::GetFont()->CalcWordWrapPosition(ImGui::GetFontSize(), first, end, text_width);
+        if (last == first) {
+            unsigned int codepoint = 0;
+            last += ImTextCharFromUtf8(&codepoint, first, end);
+        }
+        caption.append(first, last);
+        first = last;
+        while (first < end && (*first == ' ' || *first == '\t')) ++first;
+        if (first < end && *first == '\n') ++first;
+        if (first < end) caption += '\n';
+    }
+    caption += "###";
+    caption += label;
+    const float height = ImGui::CalcTextSize(caption.c_str(), nullptr, true).y + style.FramePadding.y * 2.0f;
+    return ImGui::Button(caption.c_str(), {width, std::ceil(std::max({requested.y, ImGui::GetFrameHeight(), height}))});
+}
 
 inline bool begin_workspace_combo(const char* id, const char* title, bool unprotected,
                                   const char* warning, const char* explanation, ImFont* caption,

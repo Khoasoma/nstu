@@ -1361,6 +1361,13 @@ DiagnosticResult check_server(const DiagnosticOptions& options) {
                       L"Không yêu cầu với role server.");
     }
     if (options.server_address.empty()) {
+        if (options.boot_check && options.server_port != 0) {
+            return result(
+                "server", DiagnosticSeverity::not_applicable,
+                L"NSTU server reachability", L"Khả năng kết nối server NSTU",
+                L"This client is not paired yet; server reachability is pending authenticated LAN pairing.",
+                L"Client chưa được ghép nối; chờ ghép nối LAN đã xác thực để kiểm tra kết nối server.");
+        }
         if (options.installer) {
             return result(
                 "server", DiagnosticSeverity::not_applicable,

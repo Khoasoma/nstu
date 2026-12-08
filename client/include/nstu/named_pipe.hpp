@@ -10,6 +10,11 @@ namespace nstu::client {
 
 inline constexpr wchar_t kControlPipeName[] = L"\\\\.\\pipe\\nstu-control-v1";
 
+struct PipeProcessIncarnation {
+    std::uint32_t pid = 0;
+    std::uint64_t creation_time_100ns = 0;
+};
+
 class NamedPipe {
 public:
     NamedPipe() noexcept;
@@ -25,6 +30,11 @@ public:
     [[nodiscard]] bool validate_client_process(
         std::wstring_view expected_image_path,
         std::uint32_t* session_id = nullptr,
+        std::string* error = nullptr,
+        PipeProcessIncarnation* incarnation = nullptr) const;
+    [[nodiscard]] bool validate_server_process(
+        std::wstring_view expected_image_path,
+        bool require_session_zero = true,
         std::string* error = nullptr) const;
     [[nodiscard]] bool connect_client(std::wstring_view name,
                                       std::uint32_t timeout_ms,

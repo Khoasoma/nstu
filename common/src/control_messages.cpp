@@ -389,11 +389,11 @@ std::vector<std::byte> encode_snapshot_frame(const SnapshotFrame& frame) {
         frame.width > kMaximumSnapshotWidth ||
         frame.height > kMaximumSnapshotHeight ||
         frame.captured_at_unix_milliseconds == 0 || frame.jpeg.empty() ||
-        frame.jpeg.size() > kMaximumSnapshotJpegBytes) {
+        frame.jpeg.size() > kMaximumSnapshotTransportJpegBytes) {
         return {};
     }
     std::vector<std::byte> payload;
-    payload.reserve(20 + frame.jpeg.size());
+    payload.reserve(kSnapshotFrameHeaderBytes + frame.jpeg.size());
     append_le(payload, kSnapshotFrameVersion);
     append_le(payload, frame.width);
     append_le(payload, frame.height);
@@ -421,7 +421,7 @@ std::optional<SnapshotFrame> decode_snapshot_frame(
         !read_le(payload, offset, frame.captured_at_unix_milliseconds) ||
         frame.captured_at_unix_milliseconds == 0 ||
         !read_le(payload, offset, jpeg_bytes) || jpeg_bytes == 0 ||
-        jpeg_bytes > kMaximumSnapshotJpegBytes ||
+        jpeg_bytes > kMaximumSnapshotTransportJpegBytes ||
         payload.size() - offset != jpeg_bytes) {
         return std::nullopt;
     }

@@ -120,5 +120,42 @@ int main() {
     test_explicit_overrides();
     test_bad_saved_values_fail_closed();
     test_other_runs_do_not_read_saved_client_config();
+
+    // Clean unpaired boot checks can explicitly opt into pending pairing.
+    {
+        nstu::setup::DiagnosticOptions options;
+        options.boot_check = true;
+        bool unpaired_pending = false;
+        assert(nstu::setup::load_diagnostic_boot_endpoint(
+            options, false, false, [](bool address, bool port) {
+                assert(address && port);
+                return nstu::setup::SavedDiagnosticEndpoint{std::nullopt, std::nullopt};
+            }, &unpaired_pending));
+        assert(unpaired_pending);
+        assert(options.server_address.empty());
+        assert(options.server_port != 0);
+    }
+
+    // Pending pairing must never hide corrupt or partially saved endpoints.
+    for (const auto& saved : {
+             nstu::setup::SavedDiagnosticEndpoint{L"teacher.lab", 0},
+             nstu::setup::SavedDiagnosticEndpoint{L"teacher.lab", 65536},
+             nstu::setup::SavedDiagnosticEndpoint{L"teacher.lab", 0xffffffff},
+             nstu::setup::SavedDiagnosticEndpoint{L"teacher\n", 47001},
+             nstu::setup::SavedDiagnosticEndpoint{L"", 47001},
+             nstu::setup::SavedDiagnosticEndpoint{L"", std::nullopt},
+             nstu::setup::SavedDiagnosticEndpoint{std::nullopt, 0},
+             nstu::setup::SavedDiagnosticEndpoint{std::nullopt, 47001},
+             nstu::setup::SavedDiagnosticEndpoint{L"teacher.lab", std::nullopt}}) {
+        nstu::setup::DiagnosticOptions options;
+        options.boot_check = true;
+        bool unpaired_pending = true;
+        assert(!nstu::setup::load_diagnostic_boot_endpoint(
+            options, false, false, [&](bool, bool) { return saved; },
+            &unpaired_pending));
+        assert(!unpaired_pending);
+        assert(options.server_port == 0);
+    }
     std::cout << "Diagnostics startup endpoint tests passed\n";
+    return 0;
 }

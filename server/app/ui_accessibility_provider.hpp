@@ -142,6 +142,12 @@ inline UiaRect intersection(const UiaRect& a, const UiaRect& b) noexcept {
     return {left, top, std::max(0.0, std::min(a.left + a.width, b.left + b.width) - left),
             std::max(0.0, std::min(a.top + a.height, b.top + b.height) - top)};
 }
+inline void set_clipped_bounds(Node& node, const UiaRect& bounds, const UiaRect& clip, bool offscreen = false) noexcept {
+    node.bounds = bounds;
+    const auto visible = intersection(bounds, clip);
+    node.offscreen = offscreen || visible.width <= 0 || visible.height <= 0;
+    node.hit_bounds = node.offscreen ? UiaRect{} : visible;
+}
 inline bool utf16_boundary(std::wstring_view text, LONG offset) noexcept {
     if (offset < 0 || static_cast<std::size_t>(offset) > text.size()) return false;
     return offset == 0 || static_cast<std::size_t>(offset) == text.size() ||

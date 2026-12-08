@@ -28,6 +28,9 @@ Var IsUpdate
 Var DataRoot
 Var RoomSpecified
 Var UwfSpecified
+Var AfterRestart
+Var UninstallPending
+Var UninstallPowerShell
 
 !define STAGE "@NSTU_UNIFIED_STAGE_DIR@"
 !define INTERNAL_TEST_BUILD @NSTU_INTERNAL_TEST_BUILD_VALUE@
@@ -172,14 +175,29 @@ nstu_data_root_known:
   StrCmp $2 "0" nstu_data_root_invalid
   System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r1, p 0) i .r2'
   StrCmp $2 "0" nstu_data_root_invalid
+nstu_data_root_trim:
+  StrCpy $2 $0 1 -1
+  StrCmp $2 "\" 0 nstu_install_root_trim
+  StrCpy $0 $0 -1
+  Goto nstu_data_root_trim
+nstu_install_root_trim:
+  StrCpy $2 $1 1 -1
+  StrCmp $2 "\" 0 nstu_data_root_compare
+  StrCpy $1 $1 -1
+  Goto nstu_install_root_trim
+nstu_data_root_compare:
   StrCpy $DataRoot $0
-  StrLen $2 $1
-  StrCpy $3 $0 $2
-  System::Call 'kernel32::lstrcmpiW(w r3, w r1) i .r4'
+  System::Call 'kernel32::lstrcmpiW(w r0, w r1) i .r4'
   StrCmp $4 "0" nstu_data_root_overlap
-  StrLen $2 $0
+  StrCpy $5 "$1\"
+  StrLen $2 $5
+  StrCpy $3 $0 $2
+  System::Call 'kernel32::lstrcmpiW(w r3, w r5) i .r4'
+  StrCmp $4 "0" nstu_data_root_overlap
+  StrCpy $5 "$0\"
+  StrLen $2 $5
   StrCpy $3 $1 $2
-  System::Call 'kernel32::lstrcmpiW(w r3, w r0) i .r4'
+  System::Call 'kernel32::lstrcmpiW(w r3, w r5) i .r4'
   StrCmp $4 "0" nstu_data_root_overlap
   Return
 nstu_data_root_invalid:
@@ -358,12 +376,14 @@ nstu_server_stage_failed:
 nstu_server_rollback_failed:
   MessageBox MB_ICONSTOP|MB_OK "NSTU Server update failed and rollback was attempted. Restart Windows before retrying; keep any .nstu-backup directories for repair."
 nstu_server_abort:
+  StrCmp $IsUpdate "1" nstu_server_abort_files
   nsExec::ExecToStack 'netsh.exe advfirewall firewall delete rule name="NSTU Server (TCP-In)"'
   Pop $0
   Pop $1
   nsExec::ExecToStack 'netsh.exe advfirewall firewall delete rule name="NSTU Server Discovery (UDP-In)"'
   Pop $0
   Pop $1
+nstu_server_abort_files:
   RMDir /r "$INSTDIR\.nstu-stage-server"
   RMDir /r "$INSTDIR\.nstu-stage-diagnostics"
   Abort
@@ -434,7 +454,7 @@ nstu_client_keep_uwf:
 nstu_client_keep_room:
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSTU" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSTU" "DisplayName" "NSTU Client@NSTU_INSTALLER_ROLE_SUFFIX@"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "NSTU Diagnostics" '"$INSTDIR\diagnostics\nstu-diagnostics.exe" --target=client --boot-check --auto-close --log="$R0\NSTU\boot-check.log"'
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "NSTU Diagnostics" '"$INSTDIR\diagnostics\nstu-diagnostics.exe" --target=client --boot-check --auto-close --log="%LOCALAPPDATA%\NSTU\boot-check.log"'
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\.nstu-backup-client"
   RMDir /r "$INSTDIR\.nstu-backup-diagnostics"
@@ -528,6 +548,11 @@ nstu_client_done:
 SectionEnd
 
 Section -Finish
+  SetOutPath "$INSTDIR\docs\deployment"
+  File "${STAGE}\docs\deployment\stage-uninstall.ps1"
+  File "${STAGE}\docs\deployment\finalize-uninstall.ps1"
+  File "${STAGE}\docs\deployment\uninstall-server.ps1"
+  SetOutPath "$INSTDIR"
   WriteRegStr HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NSTU" "Publisher" "Project NSTU"
   WriteRegStr HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NSTU" "UninstallString" '"$INSTDIR\\Uninstall.exe"'
   StrCmp $Role "Client" 0 nstu_finish_done
@@ -538,32 +563,132 @@ nstu_finish_reboot:
 nstu_finish_done:
 SectionEnd
 
+Function un.StageUninstall
+  nsExec::ExecToStack '"$UninstallPowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\NSTU-Uninstall\stage-uninstall.ps1" -Role "$Role" -InstallRoot "$INSTDIR" -UninstallerPath "$INSTDIR\Uninstall.exe" $AfterRestart $UninstallPending'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" nstu_unstage_done
+  StrCmp $0 "3010" nstu_unstage_reboot
+  MessageBox MB_ICONSTOP|MB_OK "NSTU removal could not be validated or staged. Uninstall identity was retained.$\r$\n$\r$\n$1"
+  Abort
+nstu_unstage_reboot:
+  SetRebootFlag true
+  SetErrorLevel 3010
+  Quit
+nstu_unstage_done:
+FunctionEnd
+
 Function un.onInit
+  SetErrorLevel 1
   SetRegView 64
-  ReadRegStr $Role HKLM "Software\\NSTU" "InstallRole"
-  StrCmp $Role "Client" 0 nstu_uninit_not_client
+  ReadRegStr $Role HKLM "Software\NSTU" "InstallRole"
+  StrCmp $Role "Client" nstu_uninit_client
+  StrCmp $Role "Server" nstu_uninit_role_checked
+  MessageBox MB_ICONSTOP|MB_OK "The registered NSTU install role is missing or invalid. Repair the installation before removal."
+  Abort
+nstu_uninit_client:
   StrCpy $0 "0"
-  ReadRegDWORD $0 HKLM "Software\\NSTU" "Frozen"
-  IntCmp $0 0 nstu_uninit_not_client nstu_uninit_frozen nstu_uninit_frozen
+  ReadRegDWORD $0 HKLM "Software\NSTU" "Frozen"
+  IntCmp $0 0 nstu_uninit_role_checked nstu_uninit_frozen nstu_uninit_frozen
 nstu_uninit_frozen:
   MessageBox MB_ICONSTOP|MB_OK "This NSTU client is in Managed mode. Disable Managed mode from the server, or run nstu-service.exe --thaw-local from an elevated command prompt, before uninstalling."
   Abort
-nstu_uninit_not_client:
+nstu_uninit_role_checked:
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/ROLE=" $1
+  IfErrors nstu_uninit_role_matches
+  StrCmp $1 $Role nstu_uninit_role_matches
+  MessageBox MB_ICONSTOP|MB_OK "The requested uninstall role does not match the registered installation."
+  Abort
+nstu_uninit_role_matches:
+  StrCpy $AfterRestart ""
+  ClearErrors
+  ${GetOptions} $0 "/AFTERRESTART=" $1
+  IfErrors nstu_uninit_parameters_done
+  StrCmp $1 "1" 0 nstu_uninit_parameters_done
+  StrCpy $AfterRestart "-AfterRestart"
+nstu_uninit_parameters_done:
+  StrCpy $UninstallPending ""
+  StrCpy $UninstallPowerShell "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
+  StrCpy $UninstallPowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ; A PowerShell 7 caller can export module paths incompatible with Windows PowerShell.
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PSModulePath", p 0)'
+  ; Run helpers from the temporary uninstaller, outside the directories being removed.
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR\NSTU-Uninstall"
+  File "${STAGE}\docs\deployment\stage-uninstall.ps1"
+  File "${STAGE}\docs\deployment\finalize-uninstall.ps1"
+  Call un.StageUninstall
+FunctionEnd
+
+Function un.RemoveOrphanService
+  nsExec::ExecToStack 'sc.exe query "$2"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "1060" nstu_unservice_done
+  StrCmp $0 "1072" nstu_unservice_pending
+  StrCmp $0 "0" 0 nstu_unservice_failed
+  nsExec::ExecToStack 'sc.exe stop "$2"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "1060" nstu_unservice_done
+  StrCmp $0 "1072" nstu_unservice_pending
+  StrCmp $0 "0" nstu_unservice_delete
+  StrCmp $0 "1062" 0 nstu_unservice_failed
+nstu_unservice_delete:
+  nsExec::ExecToStack 'sc.exe delete "$2"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "1060" nstu_unservice_done
+  StrCmp $0 "1072" nstu_unservice_pending
+  StrCmp $0 "0" 0 nstu_unservice_failed
+  StrCpy $3 40
+nstu_unservice_wait:
+  nsExec::ExecToStack 'sc.exe query "$2"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "1060" nstu_unservice_done
+  StrCmp $0 "1072" nstu_unservice_pending
+  StrCmp $0 "0" 0 nstu_unservice_failed
+  IntOp $3 $3 - 1
+  IntCmp $3 0 nstu_unservice_pending nstu_unservice_pending
+  Sleep 250
+  Goto nstu_unservice_wait
+nstu_unservice_pending:
+  StrCpy $UninstallPending "-PendingReboot"
+  Call un.StageUninstall
+nstu_unservice_failed:
+  MessageBox MB_ICONSTOP|MB_OK "NSTU service $2 could not be removed. Uninstall identity was retained.$\r$\n$\r$\n$1"
+  Abort
+nstu_unservice_done:
 FunctionEnd
 
 Section "Uninstall"
-  ReadRegStr $Role HKLM "Software\NSTU" "InstallRole"
   StrCmp $Role "Client" 0 nstu_uninstall_server
-  IfFileExists "$INSTDIR\client\nstu-service.exe" 0 nstu_uninstall_files
+  IfFileExists "$INSTDIR\client\nstu-service.exe" 0 nstu_uninstall_orphan_service
   nsExec::ExecToStack '"$INSTDIR\client\nstu-service.exe" --uninstall'
   Pop $0
   Pop $1
-  StrCmp $0 "0" nstu_uninstall_client_processes
-  MessageBox MB_ICONSTOP|MB_OK "NSTU client service removal failed.$\r$\n$\r$\n$1"
+  StrCmp $0 "3010" nstu_uninstall_pending
+  StrCmp $0 "0" nstu_uninstall_orphan_service
+  MessageBox MB_ICONSTOP|MB_OK "NSTU client service removal failed. Uninstall identity was retained.$\r$\n$\r$\n$1"
   Abort
-nstu_uninstall_client_processes:
+nstu_uninstall_orphan_service:
+  ; Check the current service name and the older registration even if the binary is missing.
+  StrCpy $2 "nstu-service"
+  Call un.RemoveOrphanService
+  StrCpy $2 "NSTUClientService"
+  Call un.RemoveOrphanService
+  nsExec::ExecToStack 'taskkill.exe /F /IM nstu-agent.exe /T'
+  Pop $0
+  Pop $1
   Goto nstu_uninstall_files
 nstu_uninstall_server:
+  nsExec::ExecToStack 'taskkill.exe /F /IM nstu-server.exe /T'
+  Pop $0
+  Pop $1
   nsExec::ExecToStack 'netsh.exe advfirewall firewall delete rule name="NSTU Server (TCP-In)"'
   Pop $0
   Pop $1
@@ -571,24 +696,32 @@ nstu_uninstall_server:
   Pop $0
   Pop $1
 nstu_uninstall_files:
-  ; Cancel any staged-removal task before deleting this uninstaller. Otherwise a later fresh
-  ; install at the same path can be removed by the stale SYSTEM task after restart.
-  nsExec::ExecToStack 'schtasks.exe /Delete /TN "NSTU-FinalizeUninstall" /F'
-  Pop $0
-  Pop $1
-  ReadEnvStr $0 "ProgramData"
-  Delete "$0\NSTU\uninstall-state.json"
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "NSTU Diagnostics"
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "NSTU Server"
-  ; Remove the Start Menu shortcut created for the server role (harmless for the
-  ; client role, where it was never created).
   Delete "$SMPROGRAMS\NSTU\NSTU Server@NSTU_INSTALLER_ROLE_SUFFIX@.lnk"
+  IfFileExists "$SMPROGRAMS\NSTU\NSTU Server@NSTU_INSTALLER_ROLE_SUFFIX@.lnk" nstu_uninstall_pending
   RMDir "$SMPROGRAMS\NSTU"
-  DeleteRegKey HKLM "Software\NSTU"
-  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSTU"
-  RMDir /r /REBOOTOK "$INSTDIR\client"
-  RMDir /r /REBOOTOK "$INSTDIR\server"
-  RMDir /r /REBOOTOK "$INSTDIR\diagnostics"
-  Delete /REBOOTOK "$INSTDIR\Uninstall.exe"
-  RMDir /REBOOTOK "$INSTDIR"
+  ; Retry locked files through the staged uninstaller; keep its identity and entry point.
+  RMDir /r "$INSTDIR\client"
+  RMDir /r "$INSTDIR\server"
+  RMDir /r "$INSTDIR\diagnostics"
+  IfFileExists "$INSTDIR\client" nstu_uninstall_pending
+  IfFileExists "$INSTDIR\server" nstu_uninstall_pending
+  IfFileExists "$INSTDIR\diagnostics" nstu_uninstall_pending
+  nsExec::ExecToStack '"$UninstallPowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\NSTU-Uninstall\finalize-uninstall.ps1" -Role "$Role" -InstallRoot "$INSTDIR" $AfterRestart -Complete'
+  Pop $0
+  Pop $1
+  StrCmp $0 "3010" nstu_uninstall_pending
+  StrCmp $0 "0" nstu_uninstall_complete
+  MessageBox MB_ICONSTOP|MB_OK "NSTU removal did not complete. Review the cleanup error before retrying.$\r$\n$\r$\n$1"
+  Abort
+nstu_uninstall_pending:
+  StrCpy $UninstallPending "-PendingReboot"
+  Call un.StageUninstall
+  Abort
+nstu_uninstall_complete:
+  RMDir "$INSTDIR\docs\deployment"
+  RMDir "$INSTDIR\docs"
+  RMDir "$INSTDIR"
+  SetErrorLevel 0
 SectionEnd

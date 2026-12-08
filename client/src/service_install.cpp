@@ -536,7 +536,8 @@ bool prepare_service_update(std::string* error) {
     return stopped && stop_installed_agents(expected_service.parent_path(), error);
 }
 
-bool uninstall_service(std::string* error) {
+bool uninstall_service(std::string* error, bool* pending_reboot) {
+    if (pending_reboot != nullptr) *pending_reboot = false;
     if (machine_frozen()) {
         set_error(error,
                   "this NSTU client is in Managed mode; disable it from the "
@@ -551,13 +552,37 @@ bool uninstall_service(std::string* error) {
     }
     SC_HANDLE service = OpenServiceW(
         manager, kManagedServiceName,
-        SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE);
+        SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP |
+            SERVICE_CHANGE_CONFIG | DELETE);
     if (service == nullptr) {
         const DWORD status = GetLastError();
         CloseServiceHandle(manager);
         if (status == ERROR_SERVICE_DOES_NOT_EXIST) return true;
         set_error(error, win32_error("open NSTU service for removal", status));
         return false;
+    }
+    std::vector<std::byte> saved_failures_buffer;
+    SERVICE_FAILURE_ACTIONS_FLAG saved_flag{};
+    bool recovery_saved = false;
+    DWORD required = 0;
+    SetLastError(ERROR_SUCCESS);
+    (void)QueryServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, nullptr,
+                               0, &required);
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && required != 0) {
+        saved_failures_buffer.resize(required);
+        auto* saved_failures =
+            reinterpret_cast<SERVICE_FAILURE_ACTIONSW*>(saved_failures_buffer.data());
+        if (QueryServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS,
+                                 reinterpret_cast<BYTE*>(saved_failures),
+                                 required, &required)) {
+            required = 0;
+            if (QueryServiceConfig2W(
+                    service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                    reinterpret_cast<BYTE*>(&saved_flag), sizeof(saved_flag),
+                    &required)) {
+                recovery_saved = true;
+            }
+        }
     }
     SERVICE_FAILURE_ACTIONSW failures{};
     SERVICE_FAILURE_ACTIONS_FLAG flag{FALSE};
@@ -579,13 +604,26 @@ bool uninstall_service(std::string* error) {
         return false;
     }
     if (!stop_service(service, false, error)) {
+        if (recovery_saved) {
+            auto* saved_failures =
+                reinterpret_cast<SERVICE_FAILURE_ACTIONSW*>(saved_failures_buffer.data());
+            (void)ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS,
+                                         saved_failures);
+            (void)ChangeServiceConfig2W(service,
+                                         SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                                         &saved_flag);
+        }
         CloseServiceHandle(service);
         CloseServiceHandle(manager);
         return false;
     }
-    const bool deleted = DeleteService(service) != FALSE ||
-                         GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE;
-    const DWORD delete_error = deleted ? ERROR_SUCCESS : GetLastError();
+    const BOOL del_ok = DeleteService(service);
+    const DWORD del_err = del_ok ? ERROR_SUCCESS : GetLastError();
+    const bool deleted = del_ok != FALSE ||
+                         del_err == ERROR_SERVICE_MARKED_FOR_DELETE;
+    const bool needs_reboot = !del_ok &&
+                              del_err == ERROR_SERVICE_MARKED_FOR_DELETE;
+    const DWORD delete_error = deleted ? ERROR_SUCCESS : del_err;
     CloseServiceHandle(service);
     CloseServiceHandle(manager);
     if (!deleted) {
@@ -595,6 +633,7 @@ bool uninstall_service(std::string* error) {
     // Clean up persistent firewall filters so removing NSTU leaves no stranded block.
     nstu::net::WfpWebsiteAllowlist allowlist;
     (void)allowlist.clear(nullptr);
+    if (pending_reboot != nullptr) *pending_reboot = needs_reboot;
     return deleted;
 }
 

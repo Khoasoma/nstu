@@ -15,6 +15,7 @@ namespace nstu::client {
 
 // Refuses while managed mode is active, disables recovery, stops the service,
 // waits for it to exit, then removes its SCM registration.
-[[nodiscard]] bool uninstall_service(std::string* error = nullptr);
+[[nodiscard]] bool uninstall_service(std::string* error = nullptr,
+                                     bool* pending_reboot = nullptr);
 
 } // namespace nstu::client

@@ -494,6 +494,21 @@ LRESULT CALLBACK scores_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (app) {
         if (message == WM_SIZE) { app->scores_layout(); return 0; }
+        if (message == WM_DPICHANGED) {
+            app->dpi = HIWORD(wparam);
+            app->update_font();
+            const auto* rect = reinterpret_cast<const RECT*>(lparam);
+            if (rect) SetWindowPos(window, nullptr, rect->left, rect->top,
+                rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            app->layout(); app->scores_layout();
+            InvalidateRect(window, nullptr, TRUE);
+            return 0;
+        }
+        if (message == WM_GETMINMAXINFO) {
+            const auto limits = reinterpret_cast<MINMAXINFO*>(lparam);
+            limits->ptMinTrackSize = {app->px(360), app->px(260)};
+            return 0;
+        }
         if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
         if (message == WM_DESTROY) { app->scores_window = nullptr; return 0; }
     }

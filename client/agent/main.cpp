@@ -1,3 +1,4 @@
+#include "nstu/agent_lock_window.hpp"
 #include "nstu/agent_protocol.hpp"
 #include "nstu/service_pairing_confirmation.hpp"
 #include "nstu/exam_profile.hpp"
@@ -6,6 +7,7 @@
 #include "nstu/exam_bridge.hpp"
 #include "nstu/exam_control.hpp"
 #include "nstu/exam_host.hpp"
+#include "nstu/remote_input_guard.hpp"
 #include "nstu/screen_snapshot.hpp"
 #include "nstu/url_validation.hpp"
 
@@ -17,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -25,6 +28,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -100,12 +104,9 @@ HWND g_chat_window = nullptr;
 HWND g_chat_messages = nullptr;
 HWND g_chat_input = nullptr;
 WNDPROC g_chat_input_original_proc = nullptr;
-// Shared Segoe UI font for the agent's Win32 form controls (chat + pairing).
-// The default GUI stock font is the dated MS Shell Dlg face; a real Segoe UI
-// pass is what stops the chat looking like a 90s dialog. Created lazily and
-// kept for the process lifetime (reclaimed by the OS at exit).
-HFONT g_ui_font = nullptr;
-UINT g_ui_font_dpi = 0;
+// Each form owns its font so moving one cannot invalidate another's controls.
+HFONT g_chat_font = nullptr;
+HFONT g_pairing_font = nullptr;
 HWND g_lock_window = nullptr;
 HWND g_annotation_window = nullptr;
 HWND g_broadcast_window = nullptr;
@@ -115,16 +116,18 @@ HWND g_pairing_teacher_input = nullptr;
 nstu::client::ExamHost g_exam_host;
 std::atomic_bool g_agent_stopping = false;
 std::atomic_bool g_locked = false;
+nstu::client::LockOverlayQueue g_lock_overlay_queue;
 std::atomic_bool g_streaming = false;
 std::atomic<std::uint8_t> g_stream_fps = 0;
 std::atomic_bool g_snapshotting = false;
+std::atomic<std::uint64_t> g_dropped_snapshot_frames{0};
 std::atomic<std::uint16_t> g_snapshot_interval_seconds = 0;
 std::atomic_bool g_viewing_broadcast = false;
 std::atomic<nstu::control::DemonstrationMode> g_broadcast_mode =
     nstu::control::DemonstrationMode::focus;
 std::atomic_bool g_broadcast_lock_input = false;
 std::atomic_bool g_demo_input_locked = false;
-std::atomic_bool g_remote_control_active = false;
+nstu::client::RemoteInputSessionGuard g_remote_control;
 std::atomic_bool g_managed = false;
 // Whether the service currently reports a live authenticated session to the
 // teacher server. The chat window is gated on this: it only opens when a
@@ -149,13 +152,13 @@ bool g_broadcast_was_visible_for_exam = false;
 void apply_broadcast_input_lock(bool lock) noexcept {
     if (lock) {
         if (!g_demo_input_locked.exchange(true)) {
-            if (!g_remote_control_active.load()) {
+            if (!g_remote_control.active()) {
                 (void)BlockInput(TRUE);
             }
         }
     } else {
         if (g_demo_input_locked.exchange(false)) {
-            if (!g_remote_control_active.load()) {
+            if (!g_remote_control.active()) {
                 (void)BlockInput(FALSE);
             }
         }
@@ -667,11 +670,35 @@ bool send_agent_status(nstu::client::NamedPipe& pipe) {
          nullptr);
 }
 
+void release_held_remote_inputs(
+    const nstu::client::HeldRemoteInputTracker::ReleaseState& held) noexcept;
+
 void stop_remote_control() noexcept {
-    if (g_remote_control_active.exchange(false)) {
-        if (!g_demo_input_locked.load()) {
-            (void)BlockInput(FALSE);
-        }
+    const auto stopped = g_remote_control.stop();
+    release_held_remote_inputs(stopped.released);
+    if (!g_demo_input_locked.load()) {
+        (void)BlockInput(FALSE);
+    }
+}
+
+void release_held_remote_inputs(
+    const nstu::client::HeldRemoteInputTracker::ReleaseState& held) noexcept {
+    for (const auto vk : held.keys) {
+        INPUT input{};
+        input.type = INPUT_KEYBOARD;
+        input.ki.wVk = vk;
+        input.ki.dwFlags = KEYEVENTF_KEYUP |
+                           (nstu::client::is_extended_virtual_key(vk)
+                                ? KEYEVENTF_EXTENDEDKEY
+                                : 0);
+        (void)SendInput(1, &input, sizeof(input));
+    }
+    if (held.release_left || held.release_right) {
+        INPUT input{};
+        input.type = INPUT_MOUSE;
+        input.mi.dwFlags = (held.release_left ? MOUSEEVENTF_LEFTUP : 0) |
+                           (held.release_right ? MOUSEEVENTF_RIGHTUP : 0);
+        (void)SendInput(1, &input, sizeof(input));
     }
 }
 
@@ -681,28 +708,40 @@ bool apply_remote_input(const nstu::wire::RemoteInputPacket& packet) {
         INPUT input{};
         input.type = INPUT_KEYBOARD;
         input.ki.wVk = packet.virtual_key;
-        input.ki.dwFlags =
+        const bool key_up =
             (packet.flags & static_cast<std::uint8_t>(
-                                nstu::wire::RemoteInputFlags::key_up))
-                ? KEYEVENTF_KEYUP
-                : 0;
+                                nstu::wire::RemoteInputFlags::key_up)) != 0;
+        input.ki.dwFlags = (key_up ? KEYEVENTF_KEYUP : 0) |
+                           (nstu::client::is_extended_virtual_key(
+                                packet.virtual_key)
+                                ? KEYEVENTF_EXTENDEDKEY
+                                : 0);
         return SendInput(1, &input, sizeof(input)) == 1;
     }
     if (packet.input_type != static_cast<std::uint8_t>(
                                 nstu::wire::RemoteInputType::mouse)) {
         return false;
     }
+
     INPUT input{};
     input.type = INPUT_MOUSE;
     const auto normalized = static_cast<std::uint8_t>(
         nstu::wire::RemoteInputFlags::mouse_normalized);
     if ((packet.flags & normalized) != 0) {
-        if (packet.x < 0 || packet.x > 65535 || packet.y < 0 ||
-            packet.y > 65535) {
+        const auto mapped =
+            nstu::client::map_primary_normalized_to_virtual_desktop(
+                packet.x, packet.y,
+                {0, 0, GetSystemMetrics(SM_CXSCREEN),
+                 GetSystemMetrics(SM_CYSCREEN)},
+                {GetSystemMetrics(SM_XVIRTUALSCREEN),
+                 GetSystemMetrics(SM_YVIRTUALSCREEN),
+                 GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                 GetSystemMetrics(SM_CYVIRTUALSCREEN)});
+        if (!mapped) {
             return false;
         }
-        input.mi.dx = packet.x;
-        input.mi.dy = packet.y;
+        input.mi.dx = mapped->x;
+        input.mi.dy = mapped->y;
     } else {
         const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -721,32 +760,34 @@ bool apply_remote_input(const nstu::wire::RemoteInputPacket& packet) {
             (height - 1));
     }
     input.mi.mouseData = packet.mouse_data;
-    // MOUSEEVENTF_MOVE is required alongside ABSOLUTE for the dx/dy to
-    // reposition the cursor; without it SendInput succeeds but the pointer
-    // never moves and button events fire at a stale location.
+    // MOUSEEVENTF_MOVE is required alongside ABSOLUTE to reposition the cursor.
     input.mi.dwFlags =
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     const auto flags = packet.flags;
-    if ((flags & static_cast<std::uint8_t>(
-                     nstu::wire::RemoteInputFlags::mouse_left_down)) != 0) {
-        input.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
-    }
-    if ((flags & static_cast<std::uint8_t>(
-                     nstu::wire::RemoteInputFlags::mouse_left_up)) != 0) {
-        input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
-    }
-    if ((flags & static_cast<std::uint8_t>(
-                     nstu::wire::RemoteInputFlags::mouse_right_down)) != 0) {
-        input.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
-    }
-    if ((flags & static_cast<std::uint8_t>(
-                     nstu::wire::RemoteInputFlags::mouse_right_up)) != 0) {
-        input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
-    }
+    const auto left_down = (flags & static_cast<std::uint8_t>(
+                                      nstu::wire::RemoteInputFlags::mouse_left_down)) != 0;
+    const auto left_up = (flags & static_cast<std::uint8_t>(
+                                    nstu::wire::RemoteInputFlags::mouse_left_up)) != 0;
+    const auto right_down = (flags & static_cast<std::uint8_t>(
+                                       nstu::wire::RemoteInputFlags::mouse_right_down)) != 0;
+    const auto right_up = (flags & static_cast<std::uint8_t>(
+                                     nstu::wire::RemoteInputFlags::mouse_right_up)) != 0;
+    if (left_down) input.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
+    if (left_up) input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
+    if (right_down) input.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
+    if (right_up) input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
     return SendInput(1, &input, sizeof(input)) == 1;
 }
 
 void pipe_control_loop(HWND overlay) {
+    std::array<wchar_t, 32768> executable{};
+    const DWORD executable_length = GetModuleFileNameW(
+        nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (executable_length == 0 || executable_length >= executable.size()) {
+        return;
+    }
+    const auto expected_service_path =
+        std::filesystem::path(executable.data()).parent_path() / L"nstu-service.exe";
     auto next_snapshot = std::chrono::steady_clock::now();
     // Live Focus streaming captures on its own fps-paced clock, distinct from
     // the slow class-view snapshot cadence above.
@@ -764,7 +805,70 @@ void pipe_control_loop(HWND overlay) {
             Sleep(50);
             continue;
         }
+        if (!pipe.validate_server_process(expected_service_path.wstring(), true,
+                                           nullptr)) {
+            pipe.close();
+            Sleep(500);
+            continue;
+        }
         bool pipe_failed = false;
+        struct CaptureRequest {
+            std::uint16_t width;
+            std::uint16_t height;
+            std::uint8_t quality;
+            bool want_stream;
+        };
+        struct CaptureResult {
+            bool ok = false;
+            bool want_stream = false;
+            std::size_t jpeg_bytes = 0;
+            double capture_ms = 0.0;
+            std::vector<std::byte> payload;
+        };
+        std::mutex capture_mutex;
+        std::condition_variable capture_cv;
+        std::optional<CaptureRequest> capture_request;
+        std::optional<CaptureResult> capture_result;
+        bool capture_busy = false;
+        bool capture_stopping = false;
+        std::thread capture_worker([&] {
+            for (;;) {
+                CaptureRequest request;
+                {
+                    std::unique_lock lock(capture_mutex);
+                    capture_cv.wait(lock, [&] {
+                        return capture_stopping || capture_request.has_value();
+                    });
+                    if (capture_stopping) return;
+                    request = *capture_request;
+                    capture_request.reset();
+                }
+                CaptureResult result;
+                result.want_stream = request.want_stream;
+                nstu::screen::JpegImage jpeg;
+                const auto capture_begin = std::chrono::steady_clock::now();
+                result.ok = nstu::screen::capture_primary_screen_jpeg(
+                    jpeg, request.width, request.height, request.quality,
+                    nstu::control::kMaximumSnapshotTransportJpegBytes, nullptr);
+                if (result.ok) {
+                    result.jpeg_bytes = jpeg.bytes.size();
+                    nstu::control::SnapshotFrame frame;
+                    frame.width = jpeg.width;
+                    frame.height = jpeg.height;
+                    frame.captured_at_unix_milliseconds = unix_milliseconds_now();
+                    frame.jpeg = std::move(jpeg.bytes);
+                    result.payload = nstu::control::encode_snapshot_frame(frame);
+                }
+                result.capture_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - capture_begin).count();
+                {
+                    std::scoped_lock lock(capture_mutex);
+                    if (capture_stopping) return;
+                    capture_result = std::move(result);
+                }
+            }
+        });
         while (!g_agent_stopping.load()) {
             // ExamHost callbacks are issued on the UI/STA thread. Only this
             // transport thread drains the queue, so WebView2 never blocks on
@@ -788,8 +892,11 @@ void pipe_control_loop(HWND overlay) {
                     break;
                 }
                 if (message->type == nstu::client::AgentMessageType::lock ||
-                    message->type == nstu::client::AgentMessageType::unlock ||
-                    message->type ==
+                    message->type == nstu::client::AgentMessageType::unlock) {
+                    g_lock_overlay_queue.enqueue(message->type);
+                    SendMessageW(overlay, kAgentCommandMessage,
+                                 static_cast<WPARAM>(message->type), 0);
+                } else if (message->type ==
                         nstu::client::AgentMessageType::stop_stream ||
                     message->type ==
                         nstu::client::AgentMessageType::keyframe_request) {
@@ -833,19 +940,21 @@ void pipe_control_loop(HWND overlay) {
                     }
                 } else if (message->type ==
                            nstu::client::AgentMessageType::remote_start) {
-                    // Arm remote control unconditionally. BlockInput(TRUE)
-                    // fails for a non-elevated / RDP-session agent, and gating
-                    // arming on it silently dropped every remote_input packet
-                    // (see apply below). Suppressing local input is a
-                    // best-effort nicety, not a precondition for control.
-                    g_remote_control_active = true;
-                    (void)BlockInput(TRUE);
+                    if (!g_remote_control.start(exam_host_engaged())) {
+                        stop_remote_control();
+                    } else {
+                        (void)BlockInput(TRUE);
+                    }
                 } else if (message->type ==
                            nstu::client::AgentMessageType::remote_input) {
                     const auto packet = nstu::client::decode_remote_input(
                         message->payload);
-                    if (packet && g_remote_control_active.load()) {
-                        (void)apply_remote_input(*packet);
+                    const bool exam_blocked = exam_host_engaged();
+                    if (packet) {
+                        (void)g_remote_control.handle_input(*packet, exam_blocked, apply_remote_input);
+                    }
+                    if (exam_blocked) {
+                        stop_remote_control();
                     }
                 } else if (message->type ==
                            nstu::client::AgentMessageType::remote_end) {
@@ -1096,6 +1205,36 @@ void pipe_control_loop(HWND overlay) {
                     break;
                 }
             }
+            std::optional<CaptureResult> completed_capture;
+            {
+                std::scoped_lock lock(capture_mutex);
+                if (capture_result) {
+                    completed_capture = std::move(capture_result);
+                    capture_result.reset();
+                    capture_busy = false;
+                }
+            }
+            if (completed_capture) {
+                auto& result = *completed_capture;
+                if (!result.ok || result.payload.empty() ||
+                    result.payload.size() > nstu::client::kMaximumAgentPayloadBytes) {
+                    ++g_dropped_snapshot_frames;
+                } else {
+                    if (!nstu::client::send_agent_message(
+                            pipe,
+                            {nstu::client::AgentMessageType::snapshot_frame,
+                             std::move(result.payload)},
+                            nullptr)) {
+                        pipe_failed = true;
+                        break;
+                    }
+                    if (result.want_stream) {
+                        stream_capture_ms_total += result.capture_ms;
+                        stream_bytes_total += result.jpeg_bytes;
+                        ++stream_frame_count;
+                    }
+                }
+            }
             const auto now = std::chrono::steady_clock::now();
             // Focus live streaming takes priority over the slow class-view
             // snapshot: while streaming, capture at the requested fps and a
@@ -1106,46 +1245,17 @@ void pipe_control_loop(HWND overlay) {
                                        g_snapshotting.load() &&
                                        now >= next_snapshot;
             if (want_stream || want_snapshot) {
-                const std::uint16_t capture_width =
-                    static_cast<std::uint16_t>(want_stream ? 1280 : 480);
-                const std::uint16_t capture_height =
-                    static_cast<std::uint16_t>(want_stream ? 720 : 270);
-                const std::uint8_t capture_quality =
-                    static_cast<std::uint8_t>(want_stream ? 60 : 52);
-                nstu::screen::JpegImage jpeg;
-                const auto capture_begin = std::chrono::steady_clock::now();
-                if (nstu::screen::capture_primary_screen_jpeg(
-                        jpeg, capture_width, capture_height, capture_quality,
-                        nstu::control::kMaximumSnapshotJpegBytes, nullptr)) {
-                    const std::size_t jpeg_bytes = jpeg.bytes.size();
-                    nstu::control::SnapshotFrame frame;
-                    frame.width = jpeg.width;
-                    frame.height = jpeg.height;
-                    frame.captured_at_unix_milliseconds =
-                        unix_milliseconds_now();
-                    frame.jpeg = std::move(jpeg.bytes);
-                    const auto payload =
-                        nstu::control::encode_snapshot_frame(frame);
-                    if (!payload.empty()) {
-                        if (!nstu::client::send_agent_message(
-                            pipe,
-                            {nstu::client::AgentMessageType::snapshot_frame,
-                             payload},
-                            nullptr)) {
-                            pipe_failed = true;
-                            break;
-                        }
-                    }
-                    if (want_stream) {
-                        stream_capture_ms_total +=
-                            std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() -
-                                capture_begin)
-                                .count();
-                        stream_bytes_total += jpeg_bytes;
-                        ++stream_frame_count;
-                    }
+                {
+                    std::scoped_lock lock(capture_mutex);
+                    if (capture_busy) continue;
+                    capture_request = CaptureRequest{
+                        static_cast<std::uint16_t>(want_stream ? 1280 : 480),
+                        static_cast<std::uint16_t>(want_stream ? 720 : 270),
+                        static_cast<std::uint8_t>(want_stream ? 60 : 52),
+                        want_stream};
+                    capture_busy = true;
                 }
+                capture_cv.notify_one();
                 if (want_stream) {
                     const std::uint8_t fps = std::clamp<std::uint8_t>(
                         g_stream_fps.load(), 5, 15);
@@ -1187,6 +1297,11 @@ void pipe_control_loop(HWND overlay) {
             }
         }
         stop_remote_control();
+        {
+            std::scoped_lock lock(capture_mutex);
+            capture_stopping = true;
+        }
+        capture_cv.notify_one();
         hide_pairing_view();
         // Losing the service pipe means chat can no longer reach the teacher
         // (chat_submit rides this pipe), so drop the connected flag and take
@@ -1214,7 +1329,33 @@ void pipe_control_loop(HWND overlay) {
             PostMessageW(overlay, kExamServiceDisconnectedMessage,
                          stop_queued ? 0 : 1, 0);
         }
+        capture_worker.join();
     }
+}
+
+void update_chat_horizontal_extent() {
+    if (g_chat_messages == nullptr) return;
+    const HDC device = GetDC(g_chat_messages);
+    if (device == nullptr) return;
+    const auto font = reinterpret_cast<HFONT>(
+        SendMessageW(g_chat_messages, WM_GETFONT, 0, 0));
+    const auto previous = font != nullptr ? SelectObject(device, font) : nullptr;
+    LONG maximum_width = 0;
+    const LRESULT count = SendMessageW(g_chat_messages, LB_GETCOUNT, 0, 0);
+    for (LRESULT index = 0; index < count; ++index) {
+        const LRESULT length = SendMessageW(g_chat_messages, LB_GETTEXTLEN, index, 0);
+        if (length == LB_ERR) continue;
+        std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
+        if (SendMessageW(g_chat_messages, LB_GETTEXT, index,
+                         reinterpret_cast<LPARAM>(text.data())) == LB_ERR) continue;
+        SIZE size{};
+        if (GetTextExtentPoint32W(device, text.data(), static_cast<int>(length), &size)) {
+            maximum_width = std::max(maximum_width, size.cx);
+        }
+    }
+    if (previous != nullptr) SelectObject(device, previous);
+    ReleaseDC(g_chat_messages, device);
+    SendMessageW(g_chat_messages, LB_SETHORIZONTALEXTENT, maximum_width + 16, 0);
 }
 
 void append_chat_line(const wchar_t* message) {
@@ -1238,16 +1379,39 @@ void append_chat_line(const wchar_t* message) {
         // which reads as a selected item in what is really a transcript.
         SendMessageW(g_chat_messages, LB_SETTOPINDEX, count - 1, 0);
     }
+    update_chat_horizontal_extent();
 }
+
+constexpr std::size_t chat_utf8_prefix_length(std::string_view text,
+                                              std::size_t maximum) noexcept {
+    auto length = std::min(text.size(), maximum);
+    while (length > 0 && length < text.size() &&
+           (static_cast<unsigned char>(text[length]) & 0xc0u) == 0x80u) {
+        --length;
+    }
+    return length;
+}
+
+static_assert(chat_utf8_prefix_length("abc", 2) == 2);
+static_assert(chat_utf8_prefix_length("a\xc3\xa0", 2) == 1);
+static_assert(chat_utf8_prefix_length("a\xe1\xbb\x87", 2) == 1);
+static_assert(chat_utf8_prefix_length("a\xe1\xbb\x87", 3) == 1);
+static_assert(chat_utf8_prefix_length("a\xf0\x9f\x98\x80", 2) == 1);
+static_assert(chat_utf8_prefix_length("a\xf0\x9f\x98\x80", 3) == 1);
+static_assert(chat_utf8_prefix_length("a\xf0\x9f\x98\x80", 4) == 1);
+static_assert(chat_utf8_prefix_length("a\xf0\x9f\x98\x80", 5) == 5);
 
 void submit_chat_message() {
     if (g_chat_input == nullptr) {
         return;
     }
-    wchar_t message_text[512]{};
-    GetWindowTextW(g_chat_input, message_text,
-                   static_cast<int>(std::size(message_text)));
-    if (message_text[0] == L'\0') {
+    // Read the complete UTF-16 input so a fixed buffer cannot split a surrogate pair.
+    std::wstring message_text(
+        static_cast<std::size_t>(GetWindowTextLengthW(g_chat_input)) + 1, L'\0');
+    const int message_length = GetWindowTextW(
+        g_chat_input, message_text.data(), static_cast<int>(message_text.size()));
+    message_text.resize(static_cast<std::size_t>(message_length));
+    if (message_text.empty()) {
         return;
     }
     // Nothing can be sent without a live teacher session; saying "You: ..."
@@ -1260,15 +1424,19 @@ void submit_chat_message() {
     // on this thread; the pipe thread drains the bounded service queue, so this
     // never blocks on the socket.
     bool queued = false;
-    const int utf8_length = WideCharToMultiByte(CP_UTF8, 0, message_text, -1,
-                                                nullptr, 0, nullptr, nullptr);
-    if (utf8_length > 1) {
-        std::string utf8(static_cast<std::size_t>(utf8_length - 1), '\0');
-        if (WideCharToMultiByte(CP_UTF8, 0, message_text, -1, utf8.data(),
-                                utf8_length, nullptr, nullptr) > 0) {
+    const int utf8_length = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, message_text.data(), message_length,
+        nullptr, 0, nullptr, nullptr);
+    if (utf8_length > 0) {
+        std::string utf8(static_cast<std::size_t>(utf8_length), '\0');
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, message_text.data(),
+                                message_length, utf8.data(), utf8_length,
+                                nullptr, nullptr) == utf8_length) {
+            utf8.resize(chat_utf8_prefix_length(utf8, 4096));
             std::vector<std::byte> payload(
                 reinterpret_cast<const std::byte*>(utf8.data()),
                 reinterpret_cast<const std::byte*>(utf8.data()) + utf8.size());
+            message_text = utf8_to_wide(payload);
             queue_service_message(
                 {nstu::client::AgentMessageType::chat_submit,
                  std::move(payload)});
@@ -1279,9 +1447,8 @@ void submit_chat_message() {
         append_chat_line(L"That message could not be sent.");
         return;
     }
-    wchar_t line[540]{};
-    swprintf_s(line, L"You: %s", message_text);
-    append_chat_line(line);
+    const std::wstring line = L"You: " + message_text;
+    append_chat_line(line.c_str());
     SetWindowTextW(g_chat_input, L"");
 }
 
@@ -1387,6 +1554,20 @@ UINT window_dpi(HWND window) noexcept {
     return 96u;
 }
 
+UINT primary_monitor_dpi() noexcept {
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    static const auto get_dpi =
+        load_proc<GetDpiForMonitorFn>(shcore, "GetDpiForMonitor");
+    UINT dpi_x = 96u, dpi_y = 96u;
+    const HMONITOR primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (get_dpi != nullptr &&
+        SUCCEEDED(get_dpi(primary, 0, &dpi_x, &dpi_y)) && dpi_x >= 72u) {
+        return dpi_x;
+    }
+    return 96u;
+}
+
 // Maps a length authored at 96 DPI onto `dpi`. Identity at 96 DPI, so the
 // layout is byte-identical on a standard display.
 int dpi_scaled(int length_at_96dpi, UINT dpi) noexcept {
@@ -1400,6 +1581,9 @@ int dpi_scaled(int length_at_96dpi, UINT dpi) noexcept {
 // disagreeing. Zero means the OS has not told us yet, so ask it.
 UINT g_chat_window_dpi = 0;
 UINT g_pairing_window_dpi = 0;
+UINT g_pairing_layout_dpi = 96;
+RECT g_pairing_caption_area{};
+RECT g_pairing_code_area{};
 
 UINT cached_or_window_dpi(UINT cached, HWND window) noexcept {
     return cached != 0u ? cached : window_dpi(window);
@@ -1459,30 +1643,131 @@ void enable_process_dpi_awareness() noexcept {
     (void)SetProcessDPIAware();
 }
 
-// Lazily builds the shared Segoe UI control font for a DPI. CLEARTYPE_QUALITY
-// keeps it crisp; ~12pt at the window's DPI matches the pairing screen's text.
 HFONT ui_font(UINT dpi) {
-    if (g_ui_font == nullptr || g_ui_font_dpi != dpi) {
-        const HFONT replacement = CreateFontW(
-            -dpi_scaled(16, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        if (replacement == nullptr) {
-            return g_ui_font;
-        }
-        if (g_ui_font != nullptr) {
-            DeleteObject(g_ui_font);
-        }
-        g_ui_font = replacement;
-        g_ui_font_dpi = dpi;
+    using SystemParametersInfoForDpiFn = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT, UINT);
+    static const auto parameters_for_dpi = load_proc<SystemParametersInfoForDpiFn>(
+        GetModuleHandleW(L"user32.dll"), "SystemParametersInfoForDpi");
+    NONCLIENTMETRICSW metrics{};
+    metrics.cbSize = sizeof(metrics);
+    if (parameters_for_dpi != nullptr && parameters_for_dpi(
+            SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi)) {
+        return CreateFontIndirectW(&metrics.lfMessageFont);
     }
-    return g_ui_font;
+    return CreateFontW(
+        -dpi_scaled(16, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 
 // Applies the current font to every child control of a form window.
 BOOL CALLBACK set_child_font(HWND child, LPARAM font) {
     SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(font), TRUE);
     return TRUE;
+}
+
+void apply_ui_font(HWND window, HFONT& owned_font, UINT dpi) {
+    const HFONT replacement = ui_font(dpi);
+    if (replacement == nullptr) return;
+    EnumChildWindows(window, set_child_font, reinterpret_cast<LPARAM>(replacement));
+    const HFONT previous = std::exchange(owned_font, replacement);
+    if (previous != nullptr) DeleteObject(previous);
+}
+
+void destroy_ui_font(HWND window, HFONT& owned_font) {
+    EnumChildWindows(window, set_child_font,
+                     reinterpret_cast<LPARAM>(GetStockObject(DEFAULT_GUI_FONT)));
+    if (owned_font != nullptr) DeleteObject(std::exchange(owned_font, nullptr));
+}
+
+SIZE measure_ui_text(HWND window, HFONT font, UINT dpi, const wchar_t* text) {
+    SIZE size{0, dpi_scaled(16, dpi)};
+    const HDC device = GetDC(window);
+    if (device == nullptr) return size;
+    const auto previous = font != nullptr ? SelectObject(device, font) : nullptr;
+    TEXTMETRICW metrics{};
+    GetTextExtentPoint32W(device, text, lstrlenW(text), &size);
+    if (GetTextMetricsW(device, &metrics))
+        size.cy = std::max(size.cy, metrics.tmHeight + metrics.tmExternalLeading);
+    if (previous != nullptr) SelectObject(device, previous);
+    ReleaseDC(window, device);
+    return size;
+}
+
+SIZE form_window_size(HWND window, UINT dpi, int width, int height) {
+    using AdjustWindowRectExForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    static const auto adjust_for_dpi = load_proc<AdjustWindowRectExForDpiFn>(
+        GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    RECT bounds{0, 0, width, height};
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE));
+    const auto extended = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE));
+    if (adjust_for_dpi != nullptr) adjust_for_dpi(&bounds, style, FALSE, extended, dpi);
+    else AdjustWindowRectEx(&bounds, style, FALSE, extended);
+    return {bounds.right - bounds.left, bounds.bottom - bounds.top};
+}
+
+void fit_chat_minimum(HWND window) {
+    MINMAXINFO limits{};
+    SendMessageW(window, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
+    RECT bounds{};
+    if (GetWindowRect(window, &bounds) &&
+        (bounds.right - bounds.left < limits.ptMinTrackSize.x ||
+         bounds.bottom - bounds.top < limits.ptMinTrackSize.y)) {
+        SetWindowPos(window, nullptr, 0, 0,
+            std::max(bounds.right - bounds.left, limits.ptMinTrackSize.x),
+            std::max(bounds.bottom - bounds.top, limits.ptMinTrackSize.y),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void layout_pairing_window(HWND window) {
+    const UINT window_scale = cached_or_window_dpi(g_pairing_window_dpi, window);
+    const int text_height = static_cast<int>(
+        measure_ui_text(window, g_pairing_font, window_scale, L"Ag").cy);
+    const UINT dpi = std::max(window_scale, static_cast<UINT>(MulDiv(text_height, 96, 16)));
+    g_pairing_layout_dpi = dpi;
+    const int margin = dpi_scaled(16, dpi);
+    const int width = dpi_scaled(484, dpi);
+    RECT caption{margin, margin, width - margin, margin};
+    std::wstring text;
+    {
+        std::scoped_lock lock(g_pairing_mutex);
+        text = g_pairing_caption;
+    }
+    if (const HDC device = GetDC(window)) {
+        const auto previous = g_pairing_font != nullptr ? SelectObject(device, g_pairing_font) : nullptr;
+        DrawTextW(device, text.c_str(), -1, &caption, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        if (previous != nullptr) SelectObject(device, previous);
+        ReleaseDC(window, device);
+    }
+    caption.right = width - margin;
+    caption.bottom = std::max(caption.bottom, caption.top + dpi_scaled(76, dpi));
+    g_pairing_caption_area = caption;
+    const int code_top = static_cast<int>(caption.bottom) + dpi_scaled(8, dpi);
+    g_pairing_code_area = {margin, code_top, width - margin, code_top + dpi_scaled(88, dpi)};
+    const int label_top = static_cast<int>(g_pairing_code_area.bottom) + dpi_scaled(8, dpi);
+    const int input_top = label_top + dpi_scaled(22, dpi);
+    const int row_height = dpi_scaled(28, dpi);
+    const int buttons_top = input_top + row_height + dpi_scaled(22, dpi);
+    MoveWindow(g_pairing_list, margin, static_cast<int>(caption.bottom) + dpi_scaled(4, dpi),
+               width - margin * 2, dpi_scaled(112, dpi), TRUE);
+    MoveWindow(GetDlgItem(window, kPairingConnect), dpi_scaled(368, dpi), input_top,
+               dpi_scaled(100, dpi), row_height, TRUE);
+    MoveWindow(g_pairing_teacher_input, dpi_scaled(190, dpi), input_top,
+               dpi_scaled(104, dpi), row_height, TRUE);
+    MoveWindow(GetDlgItem(window, kPairingInputLabel), margin, label_top,
+               width - margin * 2, dpi_scaled(20, dpi), TRUE);
+    for (int index = 0; index < 3; ++index)
+        MoveWindow(GetDlgItem(window, kPairingMatch + index), dpi_scaled(16 + index * 152, dpi),
+                   buttons_top, dpi_scaled(140, dpi), row_height, TRUE);
+    const SIZE size = form_window_size(window, window_scale, width,
+        std::max(dpi_scaled(320, dpi), buttons_top + row_height + margin));
+    RECT bounds{};
+    if (GetWindowRect(window, &bounds) &&
+        (bounds.right - bounds.left != size.cx || bounds.bottom - bounds.top != size.cy)) {
+        SetWindowPos(window, nullptr, bounds.left + (bounds.right - bounds.left - size.cx) / 2,
+                     bounds.top + (bounds.bottom - bounds.top - size.cy) / 2, size.cx, size.cy,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 // Dark surface palette for the agent's form windows. These mirror the server
@@ -1525,7 +1810,7 @@ LRESULT CALLBACK chat_window_proc(HWND window, UINT message, WPARAM wparam,
         apply_dark_titlebar(window);
         g_chat_messages = CreateWindowExW(
             0, L"LISTBOX", nullptr,
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP |
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP |
                 LBS_NOINTEGRALHEIGHT,
             0, 0, 0, 0, window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kChatMessages)),
@@ -1537,6 +1822,7 @@ LRESULT CALLBACK chat_window_proc(HWND window, UINT message, WPARAM wparam,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kChatInput)),
             GetModuleHandleW(nullptr), nullptr);
         if (g_chat_input != nullptr) {
+            SendMessageW(g_chat_input, EM_SETLIMITTEXT, 4096, 0);
             g_chat_input_original_proc = reinterpret_cast<WNDPROC>(
                 SetWindowLongPtrW(g_chat_input, GWLP_WNDPROC,
                                   reinterpret_cast<LONG_PTR>(
@@ -1556,8 +1842,8 @@ LRESULT CALLBACK chat_window_proc(HWND window, UINT message, WPARAM wparam,
             0, 0, 0, 0, window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kChatHelp)),
             GetModuleHandleW(nullptr), nullptr);
-        EnumChildWindows(window, set_child_font,
-                         reinterpret_cast<LPARAM>(ui_font(dpi)));
+        apply_ui_font(window, g_chat_font, dpi);
+        fit_chat_minimum(window);
         append_chat_line(L"NSTU client chat ready.");
         return 0;
     }
@@ -1592,13 +1878,17 @@ LRESULT CALLBACK chat_window_proc(HWND window, UINT message, WPARAM wparam,
                        static_cast<int>(std::size(caption)));
         SetBkMode(item->hDC, TRANSPARENT);
         SetTextColor(item->hDC, kTextColor);
+        const auto previous_font = SelectObject(item->hDC, g_chat_font);
         RECT text_area = item->rcItem;
         DrawTextW(item->hDC, caption, -1, &text_area,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(item->hDC, previous_font);
         return TRUE;
     }
     case WM_DPICHANGED: {
         g_chat_window_dpi = HIWORD(wparam);
+        apply_ui_font(window, g_chat_font, g_chat_window_dpi);
+        update_chat_horizontal_extent();
         const auto* suggested = reinterpret_cast<const RECT*>(lparam);
         if (suggested != nullptr) {
             SetWindowPos(window, nullptr, suggested->left, suggested->top,
@@ -1606,20 +1896,48 @@ LRESULT CALLBACK chat_window_proc(HWND window, UINT message, WPARAM wparam,
                          suggested->bottom - suggested->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        EnumChildWindows(
-            window, set_child_font,
-            reinterpret_cast<LPARAM>(ui_font(g_chat_window_dpi)));
+        fit_chat_minimum(window);
+        SendMessageW(window, WM_SIZE, 0, 0);
+        InvalidateRect(window, nullptr, TRUE);
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+        apply_ui_font(window, g_chat_font, cached_or_window_dpi(g_chat_window_dpi, window));
+        update_chat_horizontal_extent();
+        fit_chat_minimum(window);
+        SendMessageW(window, WM_SIZE, 0, 0);
+        InvalidateRect(window, nullptr, TRUE);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        const UINT dpi = cached_or_window_dpi(g_chat_window_dpi, window);
+        const SIZE send = measure_ui_text(window, g_chat_font, dpi, L"Send");
+        const SIZE help = measure_ui_text(window, g_chat_font, dpi, L"Lower Hand");
+        const SIZE raise = measure_ui_text(window, g_chat_font, dpi, L"Raise Hand");
+        const SIZE size = form_window_size(window, dpi,
+            static_cast<int>(send.cx + std::max(help.cx, raise.cx)) + dpi_scaled(164, dpi),
+            static_cast<int>(std::max(send.cy, help.cy)) + dpi_scaled(180, dpi));
+        auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+        limits->ptMinTrackSize = {std::max<LONG>(dpi_scaled(360, dpi), size.cx),
+                                 std::max<LONG>(dpi_scaled(260, dpi), size.cy)};
         return 0;
     }
     case WM_SIZE: {
         const UINT dpi = cached_or_window_dpi(g_chat_window_dpi, window);
         const int pad = dpi_scaled(8, dpi);
         const int gap = dpi_scaled(8, dpi);
-        const int row_height = dpi_scaled(28, dpi);
-        const int send_width = dpi_scaled(68, dpi);
-        const int help_width = dpi_scaled(96, dpi);
-        const int width = LOWORD(lparam);
-        const int height = HIWORD(lparam);
+        const SIZE send = measure_ui_text(window, g_chat_font, dpi, L"Send");
+        const SIZE help = measure_ui_text(window, g_chat_font, dpi, L"Lower Hand");
+        const SIZE raise = measure_ui_text(window, g_chat_font, dpi, L"Raise Hand");
+        const int row_height = std::max(dpi_scaled(28, dpi),
+            static_cast<int>(std::max(send.cy, help.cy)) + dpi_scaled(12, dpi));
+        const int send_width = std::max(dpi_scaled(68, dpi),
+            static_cast<int>(send.cx) + dpi_scaled(16, dpi));
+        const int help_width = std::max(dpi_scaled(96, dpi),
+            static_cast<int>(std::max(help.cx, raise.cx)) + dpi_scaled(16, dpi));
+        RECT client{};
+        GetClientRect(window, &client);
+        const int width = static_cast<int>(client.right);
+        const int height = static_cast<int>(client.bottom);
         // Lay the bottom row out from the right edge so the input and the
         // buttons always meet with one gap and none overhangs the frame.
         const int row_y = std::max(pad, height - pad - row_height);
@@ -1666,6 +1984,7 @@ LRESULT CALLBACK chat_window_proc(HWND window, UINT message, WPARAM wparam,
             g_chat_input_original_proc = nullptr;
         }
         g_chat_window = nullptr;
+        destroy_ui_font(window, g_chat_font);
         g_chat_messages = nullptr;
         g_chat_input = nullptr;
         return 0;
@@ -1700,24 +2019,18 @@ void submit_pairing_selection(HWND window) {
     PostMessageW(window, kPairingUpdatedMessage, 0, 0);
 }
 
-bool draw_pairing_text(HDC device, const RECT& area, int height,
-                       int weight, const wchar_t* face,
+bool draw_pairing_text(HDC device, const RECT& area, HFONT font,
                        COLORREF color, const std::wstring& content,
                        UINT format) {
     if (content.empty()) {
         return false;
     }
-    const HFONT font = CreateFontW(
-        height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH, face);
-    if (!font || !device) { if (font) DeleteObject(font); return false; }
+    if (!font || !device) return false;
     const auto previous = SelectObject(device, font);
     SetTextColor(device, color);
     RECT bounds = area;
     const bool drawn = DrawTextW(device, content.c_str(), -1, &bounds, format) > 0;
     SelectObject(device, previous);
-    DeleteObject(font);
     return drawn;
 }
 
@@ -1781,8 +2094,8 @@ LRESULT CALLBACK pairing_window_proc(HWND window, UINT message,
                 dpi_scaled(140, dpi), dpi_scaled(28, dpi), window,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(buttons[index].first)), GetModuleHandleW(nullptr), nullptr);
         }
-        EnumChildWindows(window, set_child_font,
-                         reinterpret_cast<LPARAM>(ui_font(dpi)));
+        apply_ui_font(window, g_pairing_font, dpi);
+        layout_pairing_window(window);
         return 0;
     }
     case WM_CTLCOLORLISTBOX:
@@ -1812,14 +2125,17 @@ LRESULT CALLBACK pairing_window_proc(HWND window, UINT message,
                        static_cast<int>(std::size(caption)));
         SetBkMode(item->hDC, TRANSPARENT);
         SetTextColor(item->hDC, (item->itemState & ODS_DISABLED) ? kMutedTextColor : kTextColor);
+        const auto previous_font = SelectObject(item->hDC, g_pairing_font);
         RECT text_area = item->rcItem;
         DrawTextW(item->hDC, caption, -1, &text_area,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(item->hDC, previous_font);
         return TRUE;
     }
     case WM_DPICHANGED: {
         const UINT dpi = HIWORD(wparam);
         g_pairing_window_dpi = dpi;
+        apply_ui_font(window, g_pairing_font, dpi);
         const auto* suggested = reinterpret_cast<const RECT*>(lparam);
         if (suggested != nullptr) {
             SetWindowPos(window, nullptr, suggested->left, suggested->top,
@@ -1827,28 +2143,18 @@ LRESULT CALLBACK pairing_window_proc(HWND window, UINT message,
                          suggested->bottom - suggested->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        if (g_pairing_list != nullptr) {
-            MoveWindow(g_pairing_list, dpi_scaled(16, dpi),
-                       dpi_scaled(96, dpi), dpi_scaled(452, dpi),
-                       dpi_scaled(112, dpi), TRUE);
-        }
-        if (const HWND connect = GetDlgItem(window, kPairingConnect)) {
-            MoveWindow(connect, dpi_scaled(368, dpi), dpi_scaled(218, dpi),
-                       dpi_scaled(100, dpi), dpi_scaled(28, dpi), TRUE);
-        }
-        MoveWindow(g_pairing_teacher_input, dpi_scaled(190, dpi), dpi_scaled(218, dpi),
-            dpi_scaled(104, dpi), dpi_scaled(28, dpi), TRUE);
-        MoveWindow(GetDlgItem(window, kPairingInputLabel), dpi_scaled(16, dpi), dpi_scaled(196, dpi),
-            dpi_scaled(452, dpi), dpi_scaled(20, dpi), TRUE);
-        for (int index = 0; index < 3; ++index)
-            MoveWindow(GetDlgItem(window, kPairingMatch + index), dpi_scaled(16 + index * 152, dpi),
-                dpi_scaled(268, dpi), dpi_scaled(140, dpi), dpi_scaled(28, dpi), TRUE);
-        EnumChildWindows(window, set_child_font,
-                         reinterpret_cast<LPARAM>(ui_font(dpi)));
+        layout_pairing_window(window);
+        InvalidateRect(window, nullptr, TRUE);
+        return 0;
+    }
+    case WM_SETTINGCHANGE: {
+        apply_ui_font(window, g_pairing_font, cached_or_window_dpi(g_pairing_window_dpi, window));
+        layout_pairing_window(window);
         InvalidateRect(window, nullptr, TRUE);
         return 0;
     }
     case kPairingUpdatedMessage: {
+        layout_pairing_window(window);
         PairingView view = PairingView::hidden;
         std::vector<nstu::client::AgentPairingChoice> choices;
         bool awaiting_teacher = false;
@@ -1967,7 +2273,7 @@ LRESULT CALLBACK pairing_window_proc(HWND window, UINT message,
         RECT client{};
         GetClientRect(window, &client);
         FillRect(device, &client, surface_brush());
-        const UINT dpi = cached_or_window_dpi(g_pairing_window_dpi, window);
+        const UINT dpi = g_pairing_layout_dpi;
         std::wstring caption;
         std::wstring code;
         std::optional<nstu::client::AgentPairingConfirmationRequest> rendered_request;
@@ -1978,19 +2284,18 @@ LRESULT CALLBACK pairing_window_proc(HWND window, UINT message,
             rendered_request = g_pairing_confirmation.request();
         }
         SetBkMode(device, TRANSPARENT);
-        const RECT caption_area{dpi_scaled(16, dpi), dpi_scaled(16, dpi),
-                                client.right - dpi_scaled(16, dpi),
-                                dpi_scaled(92, dpi)};
-        const bool caption_drawn = draw_pairing_text(device, caption_area, -dpi_scaled(16, dpi),
-                          FW_NORMAL, L"Segoe UI", kTextColor, caption,
+        const RECT caption_area = g_pairing_caption_area;
+        const bool caption_drawn = draw_pairing_text(device, caption_area, g_pairing_font,
+                          kTextColor, caption,
                           DT_WORDBREAK | DT_NOPREFIX);
-        const RECT code_area{dpi_scaled(16, dpi), dpi_scaled(100, dpi),
-                             client.right - dpi_scaled(16, dpi),
-                             dpi_scaled(188, dpi)};
-        const bool code_drawn = draw_pairing_text(device, code_area, -dpi_scaled(56, dpi), FW_BOLD,
-                          L"Consolas", kAccentColor, code,
+        const RECT code_area = g_pairing_code_area;
+        const HFONT code_font = CreateFontW(
+            -dpi_scaled(56, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas");
+        const bool code_drawn = draw_pairing_text(device, code_area, code_font, kAccentColor, code,
                           DT_CENTER | DT_SINGLELINE | DT_VCENTER |
                               DT_NOPREFIX);
+        if (code_font != nullptr) DeleteObject(code_font);
         const bool paint_completed = EndPaint(window, &paint) != FALSE;
         if (rendered_request) {
             const auto expected = widen_ascii(rendered_request->code.substr(0, 3) + " " + rendered_request->code.substr(3));
@@ -2012,6 +2317,7 @@ LRESULT CALLBACK pairing_window_proc(HWND window, UINT message,
         submit_pairing_confirmation(window, nstu::client::AgentPairingConfirmationChoice::cancelled);
         KillTimer(window, kPairingStatusTimer);
         KillTimer(window, kPairingExpiryTimer);
+        destroy_ui_font(window, g_pairing_font);
         g_pairing_window = nullptr;
         g_pairing_list = nullptr;
         g_pairing_teacher_input = nullptr;
@@ -2197,10 +2503,19 @@ LRESULT CALLBACK broadcast_window_proc(HWND window, UINT message,
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
                              LPARAM lparam) {
+    const auto lock_dispatch = nstu::client::dispatch_lock_overlay_message(
+        window, message, wparam, lparam, kAgentCommandMessage, g_locked,
+        g_lock_overlay_queue, exam_host_engaged());
+    if (lock_dispatch.enforce_exam_foreground) {
+        g_exam_host.enforce_foreground();
+    }
+    if (lock_dispatch.restore_order) {
+        restore_control_window_order();
+    }
+    if (lock_dispatch.handled) {
+        return lock_dispatch.lresult;
+    }
     switch (message) {
-    case WM_CLOSE:
-        ShowWindow(window, SW_HIDE);
-        return 0;
     case WM_DESTROY:
         // ExamHost owns a UI/STA WebView2 controller. Stop it before the
         // message loop exits so no asynchronous browser callback can outlive
@@ -2234,24 +2549,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     case kAgentCommandMessage: {
         const auto type = static_cast<nstu::client::AgentMessageType>(wparam);
-        if (type == nstu::client::AgentMessageType::lock) {
-            if (exam_host_engaged()) {
-                g_exam_host.enforce_foreground();
-                return 0;
-            }
-            g_locked = true;
-            ShowWindow(window, SW_SHOW);
-            restore_control_window_order();
-        } else if (type == nstu::client::AgentMessageType::unlock) {
-            if (exam_host_engaged()) {
-                g_exam_host.enforce_foreground();
-                return 0;
-            }
-            g_locked = false;
-            ShowWindow(window, SW_HIDE);
-            restore_control_window_order();
-        } else if (type ==
-                       nstu::client::AgentMessageType::managed_state) {
+        if (type == nstu::client::AgentMessageType::managed_state) {
             g_managed = lparam != 0;
             NOTIFYICONDATAW tray{};
             tray.cbSize = sizeof(tray);
@@ -2346,6 +2644,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
             g_streaming = false;
             g_stream_fps = 0;
         } else if (type == nstu::client::AgentMessageType::exam_start) {
+            stop_remote_control();
             while (const auto command = pop_exam_command_for_ui()) {
                 if (command->message.type ==
                     nstu::client::AgentMessageType::exam_stop) {
@@ -2476,6 +2775,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
     const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const int primary_width = GetSystemMetrics(SM_CXSCREEN);
+    const int primary_height = GetSystemMetrics(SM_CYSCREEN);
     HWND window = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kWindowClass, L"NSTU Lock",
         WS_POPUP, x, y, width, height, nullptr, nullptr, instance, nullptr);
@@ -2487,7 +2788,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
     // Size and centre the chat on the primary work area at that monitor's DPI
     // rather than letting the shell cascade a fixed 520x340 that is half-size
     // on a scaled display.
-    const UINT primary_dpi = window_dpi(window);
+    const UINT primary_dpi = primary_monitor_dpi();
     const int chat_width = dpi_scaled(520, primary_dpi);
     const int chat_height = dpi_scaled(340, primary_dpi);
     RECT work_area{};
@@ -2511,8 +2812,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
     g_annotation_window = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED |
             WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-        kAnnotationWindowClass, L"NSTU Annotation", WS_POPUP, x, y, width,
-        height, nullptr, nullptr, instance, nullptr);
+        kAnnotationWindowClass, L"NSTU Annotation", WS_POPUP, 0, 0,
+        primary_width, primary_height, nullptr, nullptr, instance, nullptr);
     g_broadcast_window = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         kBroadcastWindowClass, L"NSTU Teacher Broadcast", WS_POPUP, x, y,
@@ -2584,6 +2885,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
     }
     if (g_pairing_window != nullptr) {
         DestroyWindow(g_pairing_window);
+    }
+    if (g_chat_window != nullptr) {
+        DestroyWindow(g_chat_window);
     }
     DestroyWindow(g_broadcast_window);
     DestroyWindow(g_annotation_window);

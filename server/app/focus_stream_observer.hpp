@@ -1,7 +1,13 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
 
 #include "../include/nstu/stream_rearm_watchdog.hpp"
 
@@ -194,6 +200,68 @@ private:
     Owner owner_ = Owner::none;
     Request pending_;
     server::StreamRearmWatchdog watchdog_;
+};
+
+// One pending slot per client; replacements retain their FIFO position.
+template <typename Payload>
+class LatestGenerationDecodeQueue {
+public:
+    struct Job {
+        std::uint64_t client_id = 0;
+        std::uint64_t generation = 0;
+        std::uint16_t width = 0;
+        std::uint16_t height = 0;
+        Payload payload;
+    };
+
+    bool submit_if_newer(Job job) {
+        {
+            std::scoped_lock lock(mutex_);
+            if (stopped_) return false;
+            auto& last_generation = last_submitted_generation_[job.client_id];
+            if (job.generation <= last_generation) return false;
+            last_generation = job.generation;
+            if (pending_by_client_.find(job.client_id) == pending_by_client_.end())
+                order_.push_back(job.client_id);
+            pending_by_client_.insert_or_assign(job.client_id, std::move(job));
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    std::optional<Job> pop_next(bool wait = true) {
+        std::unique_lock lock(mutex_);
+        if (wait) cv_.wait(lock, [this] { return stopped_ || !order_.empty(); });
+        if (stopped_ || order_.empty()) return std::nullopt;
+        const auto client_id = order_.front();
+        Job job = std::move(pending_by_client_.at(client_id));
+        pending_by_client_.erase(client_id);
+        order_.pop_front();
+        return job;
+    }
+
+    void stop() {
+        {
+            std::scoped_lock lock(mutex_);
+            stopped_ = true;
+            pending_by_client_.clear();
+            order_.clear();
+        }
+        cv_.notify_all();
+    }
+
+    [[nodiscard]] bool stopped() const noexcept {
+        std::scoped_lock lock(mutex_);
+        return stopped_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool stopped_ = false;
+    std::unordered_map<std::uint64_t, std::uint64_t> last_submitted_generation_;
+    std::unordered_map<std::uint64_t, Job> pending_by_client_;
+    std::deque<std::uint64_t> order_;
 };
 
 } // namespace nstu::ui

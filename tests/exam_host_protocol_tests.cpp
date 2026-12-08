@@ -231,6 +231,14 @@ void exercise_exam_profile_isolation() {
         root, zero_digest, client_id, session_id));
 }
 
+void exercise_local_exam_recovery_policy() {
+    using namespace nstu::client;
+    assert(!is_local_exam_recovery_chord_allowed(ExamHostPolicy::managed, false));
+    assert(is_local_exam_recovery_chord_allowed(ExamHostPolicy::managed, true));
+    assert(is_local_exam_recovery_chord_allowed(ExamHostPolicy::ordinary_user, false));
+    assert(is_local_exam_recovery_chord_allowed(ExamHostPolicy::ordinary_user, true));
+}
+
 void exercise_ordinary_host_policy() {
     using namespace nstu::client;
     const auto managed = exam_host_window_policy(ExamHostPolicy::managed);
@@ -1765,6 +1773,7 @@ int main() {
 
     exercise_exam_path_policy();
     exercise_exam_profile_isolation();
+    exercise_local_exam_recovery_policy();
     exercise_ordinary_host_policy();
     exercise_close_capture_consumer();
     exercise_contest_lifecycle_clock();

@@ -53,12 +53,20 @@ struct SavedDiagnosticEndpoint {
 template <typename Reader>
 [[nodiscard]] bool load_diagnostic_boot_endpoint(
     DiagnosticOptions& options, bool explicit_address, bool explicit_port,
-    Reader&& read) {
+    Reader&& read, bool* unpaired_pending = nullptr) {
+    if (unpaired_pending != nullptr) *unpaired_pending = false;
     if (options.role != DiagnosticRole::client || !options.boot_check ||
         (explicit_address && explicit_port)) {
         return true;
     }
     const auto saved = read(!explicit_address, !explicit_port);
+    if (unpaired_pending != nullptr && !explicit_address && !explicit_port &&
+        !saved.address && !saved.port) {
+        *unpaired_pending = true;
+        options.server_address.clear();
+        options.server_port = 47001;
+        return true;
+    }
     bool valid = true;
     if (!explicit_address) {
         if (saved.address && valid_diagnostic_server_address(*saved.address)) {
@@ -78,6 +86,9 @@ template <typename Reader>
             valid = false;
         }
     }
+    // Empty address with a nonzero port denotes pending pairing; invalid
+    // saved endpoints must never be mistaken for that clean state.
+    if (!valid) options.server_port = 0;
     return valid;
 }
 

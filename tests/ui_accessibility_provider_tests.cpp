@@ -1,4 +1,7 @@
 #include "../server/app/ui_accessibility_provider.hpp"
+#ifdef NSTU_UIA_PRODUCT_SERVER
+#include "../server/app/snapshot_workers.hpp"
+#endif
 #ifdef NSTU_UIA_CONTEST_PRODUCER
 #include "../server/app/contest_room_panel.hpp"
 #ifdef FindText
@@ -224,6 +227,54 @@ void unicode_outputs_tree_focus_and_physical_bounds() {
     require(fragment->SetFocus() == static_cast<HRESULT>(UIA_E_INVALIDOPERATION), "UI thread tried waiting for its own focus queue");
     const Command focus = complete_request(fixture, [&] { return fragment->SetFocus(); }, [](Fixture& value, const std::atomic<bool>&) { value.nodes[0].focused = true; });
     require(focus.key == 1 && focus.action == Action::focus, "focus did not route through the queue");
+}
+
+void screen_surface_keeps_focus_invoke_and_clipped_bounds_after_reflow() {
+    Fixture fixture;
+    Node surface{7001, 0, L"Screen: Máy 01", Kind::button};
+    detail::set_clipped_bounds(surface, {20, 30, 300, 180}, {40, 50, 220, 120});
+    fixture.nodes = {surface}; fixture.publish();
+    auto root = fixture.root();
+    auto screen = child(root.get(), 0);
+    const LONG identity = runtime(screen.get());
+    auto fragment = query<IRawElementProviderFragment>(screen.get());
+    auto invoke = query<IInvokeProvider>(screen.get());
+    VARIANT focusable{};
+    require(screen->GetPropertyValue(UIA_IsKeyboardFocusablePropertyId, &focusable) == S_OK &&
+            focusable.vt == VT_BOOL && focusable.boolVal == VARIANT_TRUE, "screen surface is not keyboard focusable");
+    VariantClear(&focusable);
+    UiaRect bounds{};
+    require(fragment->get_BoundingRectangle(&bounds) == S_OK && bounds.left == 20 && bounds.width == 300,
+            "screen surface lost its full physical bounds when clipped");
+    require(fixture.nodes[0].hit_bounds && fixture.nodes[0].hit_bounds->left == 40 &&
+            fixture.nodes[0].hit_bounds->width == 220 && !fixture.nodes[0].offscreen,
+            "screen surface hit bounds include the clipped region");
+    const Command focused = complete_request(fixture, [&] { return fragment->SetFocus(); },
+        [](Fixture& value, const std::atomic<bool>&) { value.nodes[0].focused = true; });
+    require(focused.key == 7001 && focused.action == Action::focus, "screen focus bypassed the existing command contract");
+    require(invoke->Invoke() == S_OK, "screen activation was not admitted");
+    std::vector<Command> commands;
+    require(fixture.bridge->take_commands(commands) == S_OK && commands.size() == 1, "screen activation did not queue one command");
+    const Command invoked = commands.front();
+    require(fixture.bridge->begin_command(invoked) == S_OK && fixture.bridge->complete_command(invoked, S_OK) == S_OK,
+            "screen activation did not complete through the existing dispatcher");
+    require(invoked.key == 7001 && invoked.action == Action::invoke, "screen activation bypassed the existing invoke contract");
+    fixture.nodes[0].name = L"Screen: Computer 01";
+    detail::set_clipped_bounds(fixture.nodes[0], {60, 70, 420, 240}, {0, 0, 500, 400});
+    fixture.publish();
+    require(runtime(screen.get()) == identity && name(screen.get()) == L"Screen: Computer 01",
+            "screen localization or DPI reflow replaced a continuing provider");
+    require(fragment->get_BoundingRectangle(&bounds) == S_OK && bounds.left == 60 && bounds.width == 420,
+            "screen bounds did not follow DPI reflow");
+    fixture.nodes[0].focused = false;
+    detail::set_clipped_bounds(fixture.nodes[0], {600, 70, 420, 240}, {0, 0, 500, 400});
+    fixture.publish();
+    require(fixture.nodes[0].offscreen && fixture.nodes[0].hit_bounds && fixture.nodes[0].hit_bounds->width == 0,
+            "fully clipped screen remained interactive");
+    require(invoke->Invoke() == static_cast<HRESULT>(UIA_E_INVALIDOPERATION), "fully clipped screen admitted activation");
+    detail::set_clipped_bounds(fixture.nodes[0], {60, 70, 420, 240}, {0, 0, 500, 400}, true);
+    require(fixture.nodes[0].offscreen && fixture.nodes[0].hit_bounds && fixture.nodes[0].hit_bounds->height == 0,
+            "hidden screen retained a visible hit region");
 }
 
 void selections_are_required_exclusive_and_report_committed_state() {
@@ -1353,6 +1404,7 @@ struct OwnedProduct {
                                    directory.c_str(), &startup, &process), "owned product creation failed");
             require(AssignProcessToJobObject(job, process.hProcess), "owned product job assignment failed");
             require(ResumeThread(process.hThread) != static_cast<DWORD>(-1), "owned product resume failed");
+            (void)AllowSetForegroundWindow(process.dwProcessId);
             std::wcout << L"Owned product PID=" << process.dwProcessId << L" executable=" << executable.wstring()
                        << L" empty cwd=" << directory.wstring() << L" arguments=--contests --ui-scale=1.0 --language=en --light\n";
         } catch (...) { cleanup(); throw; }
@@ -1396,6 +1448,55 @@ struct OwnedProduct {
                     "UIA element belongs to another process");
         }
     }
+    void ensure_foreground() const {
+        if (window != nullptr && GetForegroundWindow() == window) return;
+        guard();
+        require(window != nullptr, "owned foreground window missing");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        do {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            (void)AllowSetForegroundWindow(process.dwProcessId);
+            ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+            (void)BringWindowToTop(window);
+            (void)SetForegroundWindow(window);
+            if (GetForegroundWindow() != window) {
+                INPUT unlock_input{};
+                unlock_input.type = INPUT_KEYBOARD;
+                unlock_input.ki.wVk = 0xFC; // VK_NONAME key-up leaves menus and modifiers unchanged.
+                unlock_input.ki.dwFlags = KEYEVENTF_KEYUP;
+                (void)SendInput(1, &unlock_input, sizeof(unlock_input));
+                (void)AllowSetForegroundWindow(process.dwProcessId);
+                ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+                (void)SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                                   SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                (void)SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                   SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                (void)BringWindowToTop(window);
+                (void)SetForegroundWindow(window);
+            }
+            if (GetForegroundWindow() != window) {
+                const HWND foreground = GetForegroundWindow();
+                const DWORD current_thread = GetCurrentThreadId();
+                const DWORD foreground_thread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+                const DWORD window_thread = GetWindowThreadProcessId(window, nullptr);
+                const bool foreground_attached = foreground_thread != 0 && foreground_thread != current_thread &&
+                    AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE;
+                const bool window_attached = window_thread != 0 && window_thread != current_thread && window_thread != foreground_thread &&
+                    AttachThreadInput(current_thread, window_thread, TRUE) != FALSE;
+                (void)BringWindowToTop(window);
+                (void)SetForegroundWindow(window);
+                if (window_attached) (void)AttachThreadInput(current_thread, window_thread, FALSE);
+                if (foreground_attached) (void)AttachThreadInput(current_thread, foreground_thread, FALSE);
+            }
+            if (GetForegroundWindow() == window) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } while (std::chrono::steady_clock::now() < deadline);
+        require(GetForegroundWindow() == window, "owned product could not acquire desktop foreground focus");
+    }
     void discover() {
         wchar_t image[32768]{}; DWORD size = static_cast<DWORD>(std::size(image));
         require(QueryFullProcessImageNameW(process.hProcess, 0, image, &size) &&
@@ -1413,12 +1514,16 @@ struct OwnedProduct {
                 }
                 return TRUE;
             }, reinterpret_cast<LPARAM>(this));
-            return window != nullptr;
+            DWORD_PTR probe_result = 0;
+            return window != nullptr && IsWindowVisible(window) != FALSE &&
+                SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 50, &probe_result) != 0;
         }, "owned product HWND was not created");
         guard();
+        ensure_foreground();
     }
     void dismiss_pane() const {
         guard();
+        ensure_foreground();
         // Popup lifecycle has no UIA close pattern; target only this fixture's verified HWND.
         require(PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 1) && PostMessageW(window, WM_KEYUP, VK_ESCAPE, 1), "owned popup Escape messages failed");
     }
@@ -1432,6 +1537,56 @@ struct OwnedProduct {
         require(waited == WAIT_OBJECT_0 && exit == 0, "owned product did not exit gracefully with zero status");
     }
 };
+void snapshot_workers_preserve_generation_and_join_on_shutdown() {
+    nstu::server_app::SnapshotDecodeCoordinator decoder;
+    const auto payload = std::make_shared<const std::vector<std::byte>>();
+    require(decoder.submit_if_newer({17, 1, 1, 1, payload}), "snapshot decoder rejected its first generation");
+    require(!decoder.submit_if_newer({17, 1, 1, 1, payload}), "snapshot decoder admitted a duplicate generation");
+    decoder.start();
+    std::optional<nstu::server_app::DecodedSnapshot> decoded;
+    await_product([&] {
+        require(!decoder.take(17, 2), "snapshot decoder consumed a different generation");
+        decoded = decoder.take(17, 1);
+        return decoded.has_value();
+    }, "snapshot decoder did not publish its JPEG failure");
+    require(decoded->generation == 1 && !decoded->ok && !decoded->error.empty(), "snapshot decoder lost its generation or JPEG error");
+    require(!decoder.take(17, 1), "snapshot decoder returned the same result twice");
+    require(decoder.submit_if_newer({17, 2, 1, 1, payload}), "snapshot decoder rejected a newer generation");
+
+    std::atomic<bool> first_published = false;
+    std::atomic<bool> resume_worker = false;
+    nstu::server_app::SnapshotDecodeCoordinator streaming_decoder;
+    struct ResumeWorker {
+        std::atomic<bool>& resume;
+        ~ResumeWorker() { resume.store(true); resume.notify_one(); }
+    } resume_on_exit{resume_worker};
+    // The job releases its payload after publishing, holding the worker before generation 2.
+    auto first_payload = std::shared_ptr<const std::vector<std::byte>>(
+        new std::vector<std::byte>(), [&](const std::vector<std::byte>* bytes) {
+            delete bytes;
+            first_published.store(true);
+            while (!resume_worker.load()) resume_worker.wait(false);
+        });
+    require(streaming_decoder.submit_if_newer({23, 1, 1, 1, std::move(first_payload)}),
+            "streaming decoder rejected generation 1");
+    streaming_decoder.start();
+    await_product([&] { return first_published.load(); }, "generation 1 did not finish decoding");
+    require(streaming_decoder.submit_if_newer({23, 2, 1, 1, payload}),
+            "streaming decoder rejected generation 2 before the UI tick");
+    decoded = streaming_decoder.take_newer(23, 0);
+    require(decoded && decoded->generation == 1,
+            "newer control-plane generation starved an already decoded frame");
+    resume_worker.store(true);
+    resume_worker.notify_one();
+    await_product([&] {
+        decoded = streaming_decoder.take_newer(23, 1);
+        return decoded.has_value();
+    }, "generation 2 did not finish decoding");
+    require(decoded->generation == 2, "streaming decoder did not advance after generation 1");
+    // Destruction must join even with pending decode work or an idle capture wait.
+    nstu::server_app::BroadcastCaptureWorker capture;
+    require(!capture.take_result(), "idle broadcast capture published an unsolicited frame");
+}
 std::wstring native_name(IUIAutomationElement* element) {
     BSTR value = nullptr;
     native_ok("CurrentName", element->get_CurrentName(&value));
@@ -1821,6 +1976,7 @@ void actual_product_settings_patterns_commit_and_announce() {
     auto sample = native_setting(automation.get(), window_element, product, 10);
     RECT sample_default{};
     native_ok("ReadingSample.defaultBounds", sample->get_CurrentBoundingRectangle(&sample_default));
+    product.ensure_foreground();
     product.guard(combo.get()); native_ok("Reading.SetFocus", combo->SetFocus());
     BOOL focused = FALSE;
     native_ok("Reading.HasKeyboardFocus", combo->get_CurrentHasKeyboardFocus(&focused));
@@ -1852,6 +2008,7 @@ void actual_product_settings_patterns_commit_and_announce() {
                   << " ownedPID=" << product.process.dwProcessId << '\n' << std::flush;
     };
     const auto change_expansion = [&](const char* operation, bool opening) {
+        product.ensure_foreground();
         product.guard(combo.get());
         trace_ancestry("before");
         const auto trace_events = [&](const char* stage) {
@@ -1898,9 +2055,14 @@ void actual_product_settings_patterns_commit_and_announce() {
     auto reopened_list = native_setting(automation.get(), window_element, product, 5);
     require(native_runtime(reopened_list.get()) != first_list_id, "actual reading list reused a closed popup incarnation");
     large = native_setting(automation.get(), window_element, product, 7);
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    await_product([&] {
+        product.ensure_foreground();
+        BOOL has_focus = FALSE;
+        return large->get_CurrentHasKeyboardFocus(&has_focus) == S_OK && has_focus;
+    }, "reopened Large focus did not settle");
     native_ok("Large.reopenedHasKeyboardFocus", large->get_CurrentHasKeyboardFocus(&focused));
     IUIAutomationElement* focused_element = nullptr;
+    product.ensure_foreground();
     native_ok("GetFocusedElement.afterReopen", automation->GetFocusedElement(&focused_element));
     Com<IUIAutomationElement> focused_owner(focused_element);
     product.guard(focused_element);
@@ -1934,7 +2096,11 @@ void actual_product_settings_patterns_commit_and_announce() {
                   "actual Largest font/sample did not finish growing before reopening");
     change_expansion("Reading.ReopenLargest", true);
     largest = native_setting(automation.get(), window_element, product, 9);
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    await_product([&] {
+        product.ensure_foreground();
+        BOOL has_focus = FALSE;
+        return largest->get_CurrentHasKeyboardFocus(&has_focus) == S_OK && has_focus;
+    }, "reopened Largest focus did not settle");
     native_ok("Largest.reopenedHasKeyboardFocus", largest->get_CurrentHasKeyboardFocus(&focused));
     require(focused, "reopening Largest did not focus its current option");
     change_expansion("Reading.CollapseLargest", false);
@@ -1948,6 +2114,7 @@ void actual_product_settings_patterns_commit_and_announce() {
     // WM_SIZE precedes rendering; operate only after the resized Settings layout is published.
     await_product([&] { RECT actual{}; return pane->get_CurrentBoundingRectangle(&actual) == S_OK &&
         actual.right > actual.left && actual.bottom > actual.top && actual.right-actual.left <= 500 && actual.bottom-actual.top <= 400; }, "compact Settings layout was not published");
+    product.ensure_foreground();
     native_ok("Reading.CompactFocus",combo->SetFocus());
     BOOL compact_focus = FALSE, compact_offscreen = TRUE;
     native_ok("Reading.CompactHasFocus",combo->get_CurrentHasKeyboardFocus(&compact_focus));
@@ -1998,6 +2165,7 @@ void actual_product_settings_patterns_commit_and_announce() {
     native_ok("Reading.CacheReopenedCombo", combo->BuildUpdatedCache(event_cache, &reopened_cached_combo));
     Com<IUIAutomationElement> reopened_cached_combo_owner(reopened_cached_combo);
     require(reopened_cached_combo && current_combo_focus(reopened_cached_combo), "current reading combo failed focus identity probe");
+    product.ensure_foreground();
     product.guard(combo.get()); native_ok("Reading.reopenedSetFocus", combo->SetFocus());
     await_product([&] {
         Com<IUIAutomationElement> sender(events->focus_sender.exchange(nullptr));
@@ -2079,14 +2247,17 @@ void actual_product_contest_fields_ranges_tabs_toggles_and_guards() {
     BOOL read_only = TRUE; native_ok("Contest.Value.IsReadOnly",value->get_CurrentIsReadOnly(&read_only)); require(!read_only, "native mutable room title was presented as read-only");
     const std::wstring unicode = L"A\u0302\u0301 \U0001F600 Việt";
     native_ok("Contest.Value.Unicode",native_set_value(value.get(),unicode)); require(native_value(value.get()) == unicode, "real title setter lost combining or supplementary Unicode");
+    product.ensure_foreground();
     native_ok("Contest.Edit.SetFocus",title->SetFocus());
     BOOL focused = FALSE; native_ok("Contest.Edit.HasFocus",title->get_CurrentHasKeyboardFocus(&focused)); require(focused, "real title focus did not commit native ImGui focus");
     auto teacher_label = find(L"Teacher display label",UIA_EditControlTypeId);
     product.guard();
+    product.ensure_foreground();
     require(PostMessageW(product.window,WM_KEYDOWN,VK_TAB,1) && PostMessageW(product.window,WM_KEYUP,VK_TAB,1), "owned keyboard Tab messages failed");
     await_product([&] { BOOL teacher_focus = FALSE, title_focus = TRUE; return teacher_label->get_CurrentHasKeyboardFocus(&teacher_focus) == S_OK && teacher_focus &&
         title->get_CurrentHasKeyboardFocus(&title_focus) == S_OK && !title_focus; }, "native keyboard Tab did not publish the next edit's exclusive focus");
     IUIAutomationElement* keyboard_focused = nullptr;
+    product.ensure_foreground();
     native_ok("Contest.Keyboard.GetFocusedElement",automation->GetFocusedElement(&keyboard_focused)); Com<IUIAutomationElement> keyboard_owner(keyboard_focused);
     product.guard(keyboard_focused);
     require(native_runtime(keyboard_focused) == native_runtime(teacher_label.get()) && native_value(value.get()) == unicode,
@@ -2095,6 +2266,7 @@ void actual_product_contest_fields_ranges_tabs_toggles_and_guards() {
     BOOL teacher_caret_active = FALSE; IUIAutomationTextRange* keyboard_caret = nullptr;
     native_ok("Contest.Keyboard.TeacherCaret",teacher_text->GetCaretRange(&teacher_caret_active,&keyboard_caret)); Com<IUIAutomationTextRange> keyboard_caret_owner(keyboard_caret);
     require(teacher_caret_active && native_range_text(keyboard_caret).empty(), "native keyboard focus did not expose the next edit's active caret");
+    product.ensure_foreground();
     native_ok("Contest.Keyboard.ReturnTitle",title->SetFocus());
     auto text = native_pattern<IUIAutomationTextPattern2>(title.get(),UIA_TextPattern2Id);
     IUIAutomationTextRange* raw_range = nullptr; native_ok("Contest.DocumentRange",text->get_DocumentRange(&raw_range)); Com<IUIAutomationTextRange> document(raw_range);
@@ -2140,6 +2312,7 @@ void actual_product_contest_fields_ranges_tabs_toggles_and_guards() {
     LONG lower = 0, upper = -1; require(rectangles && SafeArrayGetLBound(rectangles,1,&lower) == S_OK && SafeArrayGetUBound(rectangles,1,&upper) == S_OK && upper - lower + 1 == 4,
         "real horizontal range scroll returned without visible substring geometry"); SafeArrayDestroy(rectangles);
     auto publication = find(L"Publish aggregate standings to students",UIA_CheckBoxControlTypeId); show(publication.get());
+    product.ensure_foreground();
     native_ok("Contest.Checkbox.SetFocusFromEdit",publication->SetFocus());
     BOOL checkbox_focused = FALSE;
     native_ok("Contest.Checkbox.Focused",publication->get_CurrentHasKeyboardFocus(&checkbox_focused));
@@ -2151,6 +2324,7 @@ void actual_product_contest_fields_ranges_tabs_toggles_and_guards() {
     native_ok("Contest.Toggle.Restore",toggle->Toggle());
     auto details = find(L"Room details",UIA_GroupControlTypeId); show(details.get());
     auto disclosure = native_pattern<IUIAutomationExpandCollapsePattern>(details.get(),UIA_ExpandCollapsePatternId); native_ok("Contest.Details.Expand",disclosure->Expand());
+    product.ensure_foreground();
     auto port = find(L"Room port (TCP and UDP)",UIA_EditControlTypeId); show(port.get()); native_ok("Contest.Port.Focus",port->SetFocus());
     auto port_value = native_pattern<IUIAutomationValuePattern>(port.get(),UIA_ValuePatternId);
     for (const auto& pair : {std::pair{L"+01",L"1"},std::pair{L"000012",L"12"},std::pair{L"-1",L"-1"}}) {
@@ -2169,6 +2343,7 @@ void actual_product_contest_fields_ranges_tabs_toggles_and_guards() {
     require(port_document->MoveEndpointByRange(TextPatternRangeEndpoint_End,other_document.get(),TextPatternRangeEndpoint_Start) == E_INVALIDARG &&
             native_range_text(port_document.get()) == port_before && native_range_text(other_document.get()) == title_before,
             "different native edit owners moved either range");
+    product.ensure_foreground();
     native_ok("Contest.Port.SelectAll",port_document->Select()); product.guard(port.get()); require(PostMessageW(product.window,WM_CHAR,L'-',1), "owned active partial integer input failed");
     await_product([&] { return native_value(port_value.get()) == L"-"; }, "actual native partial integer edit was not preserved in UIA");
     native_ok("Contest.Port.NormalizeActive",native_set_value(port_value.get(),L"+01")); require(native_value(port_value.get()) == L"1", "active native partial integer did not reload admitted canonical value");
@@ -2275,6 +2450,7 @@ int main(int argc, char** argv) {
         } else {
         interface_identity_and_real_pattern_matrix();
         unicode_outputs_tree_focus_and_physical_bounds();
+        screen_surface_keeps_focus_invoke_and_clipped_bounds_after_reflow();
         selections_are_required_exclusive_and_report_committed_state();
         fixed_combo_delegates_its_current_localized_selection();
         complete_512_node_tree_rejects_513_without_truncation();
@@ -2300,6 +2476,7 @@ int main(int argc, char** argv) {
         actual_contest_producers_publish_all_64_rows_private_guards_and_exact_lifetimes();
 #endif
 #ifdef NSTU_UIA_PRODUCT_SERVER
+        snapshot_workers_preserve_generation_and_join_on_shutdown();
         owned_model_text_revisions_and_live_notices_deliver_change_only_events();
 #endif
         std::cout << "UI accessibility provider tests passed\n";

@@ -87,6 +87,8 @@ nstu::setup::SavedDiagnosticEndpoint read_saved_endpoint(bool read_address,
     // NSIS uses SetRegView 64. Query the same machine-wide view explicitly,
     // including if a technician launches a 32-bit diagnostics helper.
     if (read_address) {
+        // Preserve read/type/format failures as invalid values, not absence.
+        saved.address = L"";
         std::array<wchar_t, 254> address{};
         DWORD bytes = static_cast<DWORD>(sizeof(address));
         const auto status = RegGetValueW(
@@ -101,17 +103,21 @@ nstu::setup::SavedDiagnosticEndpoint read_saved_endpoint(bool read_address,
                 // address validation rejects embedded NULs or trailing data.
                 saved.address = std::wstring(address.data(), characters - 1);
             }
+        } else if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+            saved.address.reset();
         }
     }
     if (read_port) {
         DWORD port = 0;
         DWORD bytes = sizeof(port);
-        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\NSTU", L"ServerPort",
-                         RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY |
-                             RRF_ZEROONFAILURE,
-                         nullptr, &port, &bytes) == ERROR_SUCCESS &&
-            bytes == sizeof(port)) {
+        const auto status = RegGetValueW(
+            HKEY_LOCAL_MACHINE, L"Software\\NSTU", L"ServerPort",
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY | RRF_ZEROONFAILURE,
+            nullptr, &port, &bytes);
+        if (status == ERROR_SUCCESS && bytes == sizeof(port)) {
             saved.port = port;
+        } else if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) {
+            saved.port = 0;
         }
     }
     return saved;
@@ -167,21 +173,27 @@ Options parse_options() {
             options.invalid_configuration = true;
         }
     }
-    if (const auto report = argument_value(argc, argv, L"--report=")) {
+    const auto report = argument_value(argc, argv, L"--report=");
+    const auto log = argument_value(argc, argv, L"--log=");
+    if (report) {
         options.report_path = *report;
-    } else if (const auto log = argument_value(argc, argv, L"--log=")) {
+    } else if (log) {
         options.report_path = *log;
     }
     options.diagnostics.installer = has_argument(argc, argv, L"--installer");
     options.diagnostics.boot_check = has_argument(argc, argv, L"--boot-check");
+    if (options.diagnostics.boot_check && !report && !log) {
+        options.report_path = L"%LOCALAPPDATA%\\NSTU\\boot-check.log";
+    }
     options.auto_close = has_argument(argc, argv, L"--auto-close");
     options.stay_open = has_argument(argc, argv, L"--diagnostics-stay-open");
     if (has_argument(argc, argv, L"--language=vi")) {
         options.language = Language::vietnamese;
     }
+    bool unpaired_pending = false;
     if (!nstu::setup::load_diagnostic_boot_endpoint(
             options.diagnostics, address.has_value(), port.has_value(),
-            read_saved_endpoint)) {
+            read_saved_endpoint, &unpaired_pending)) {
         options.invalid_configuration = true;
     }
     return options;
@@ -273,8 +285,24 @@ void finish(HWND window) {
     if (!g_options.report_path.empty()) {
         std::string error;
         try {
-            g_report_written = nstu::setup::write_diagnostic_report_json(
-                g_options.report_path, g_options.diagnostics, g_results, &error);
+            if (g_options.diagnostics.boot_check &&
+                g_options.report_path.native().find(L'%') != std::wstring::npos) {
+                const auto required = ExpandEnvironmentStringsW(
+                    g_options.report_path.c_str(), nullptr, 0);
+                std::wstring expanded(required, L'\0');
+                const auto written = required == 0 ? 0 : ExpandEnvironmentStringsW(
+                    g_options.report_path.c_str(), expanded.data(), required);
+                if (written == 0 || written > required) {
+                    error = "diagnostic report environment expansion failed";
+                } else {
+                    expanded.resize(written - 1);
+                    g_options.report_path = expanded;
+                }
+            }
+            if (error.empty()) {
+                g_report_written = nstu::setup::write_diagnostic_report_json(
+                    g_options.report_path, g_options.diagnostics, g_results, &error);
+            }
         } catch (...) {
             g_report_written = false;
         }

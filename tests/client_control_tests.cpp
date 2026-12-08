@@ -1,11 +1,15 @@
 #include "nstu/auth.hpp"
+#include "nstu/agent_protocol.hpp"
 #include "nstu/secret_store.hpp"
 #include "nstu/client_control.hpp"
 #include "nstu/control_plane.hpp"
 #include "nstu/exam_host.hpp"
 #include "nstu/exam_telemetry.hpp"
 #include "nstu/exam_telemetry_router.hpp"
+#include "nstu/remote_input_guard.hpp"
 #include "nstu/multicast.hpp"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <array>
@@ -21,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -296,6 +301,103 @@ void test_exam_telemetry_router() {
         assert(decoded->sequence == 12);
         assert(decoded->samples.size() == 1);
     }
+}
+
+void test_quiet_connection_outbound_wakeup() {
+    HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    assert(wake != nullptr);
+    nstu::client::ClientRuntimeConfig config;
+    config.server_address = "127.0.0.1";
+    config.client_id.fill(std::byte{0x45});
+    config.key_id = 11;
+    config.pre_shared_key.assign(nstu::security::kMinimumProtocolKeyBytes,
+                                 std::byte{0x56});
+    std::string error;
+    nstu::net::TcpSocket listener;
+    assert(listener.listen(0, 4, &error));
+    config.server_port = listener.local_port(&error);
+
+    std::mutex queue_mutex;
+    std::optional<nstu::client::ClientOutboundCommand> outbound;
+    std::atomic_bool idle = false;
+    std::stop_source stop_source;
+    std::chrono::steady_clock::time_point t1;
+    const auto payload = nstu::control::encode_freeze_state(false);
+    std::thread server([&] {
+        std::string server_error;
+        auto socket = listener.accept(&server_error);
+        assert(socket.is_open());
+        assert(socket.set_io_timeouts(2000, 2000, &server_error));
+        nstu::security::ReplayProtector replay;
+        const nstu::control::KeyResolver resolver =
+            [&](const nstu::security::ClientId& id, std::uint32_t key_id)
+                -> std::optional<std::vector<std::byte>> {
+            if (id == config.client_id && key_id == config.key_id) {
+                return config.pre_shared_key;
+            }
+            return std::nullopt;
+        };
+        const auto now = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        auto session = nstu::control::server_handshake(
+            socket, resolver, replay, now, &server_error);
+        assert(session.has_value());
+        nstu::control::AuthenticatedControlChannel channel(
+            std::move(socket), std::move(*session));
+        const auto hello = channel.receive(&server_error);
+        assert(hello.has_value());
+        assert(hello->envelope.type == nstu::protocol::CommandType::hello);
+        const auto command = channel.receive(&server_error);
+        t1 = std::chrono::steady_clock::now();
+        assert(command.has_value());
+        assert(command->envelope.type == nstu::protocol::CommandType::freeze_report);
+        assert(command->payload == payload);
+        assert(channel.send(nstu::protocol::CommandType::lock, 1, {},
+                            &server_error));
+    });
+    nstu::client::ClientConnectionOptions options;
+    options.enable_authenticated_discovery = false;
+    options.outbound_wake_event = wake;
+    bool succeeded = false;
+    std::thread client([&] {
+        succeeded = nstu::client::run_client_control_session(
+            config, stop_source.get_token(),
+            [] {
+                nstu::control::ClientStatusReport status;
+                status.hostname = "WAKEUP-PC";
+                return status;
+            },
+            [&](const nstu::control::AuthenticatedCommand& command) {
+                assert(command.envelope.type == nstu::protocol::CommandType::lock);
+                stop_source.request_stop();
+            },
+            [&]() -> std::optional<nstu::client::ClientOutboundCommand> {
+                std::scoped_lock lock(queue_mutex);
+                if (!outbound) {
+                    idle = true;
+                }
+                return std::exchange(outbound, std::nullopt);
+            },
+            &error, {}, options);
+    });
+    assert(wait_until([&] { return idle.load(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        std::scoped_lock lock(queue_mutex);
+        outbound = nstu::client::ClientOutboundCommand{
+            nstu::protocol::CommandType::freeze_report, payload};
+    }
+    const BOOL signaled = SetEvent(wake);
+    assert(signaled != FALSE);
+    client.join();
+    server.join();
+    CloseHandle(wake);
+    assert(succeeded);
+    assert(error.empty());
+    assert(t1 - t0 < std::chrono::milliseconds(50));
+    nstu::client::clear_client_runtime_config(config);
 }
 
 void test_low_priority_telemetry_scheduling() {
@@ -1704,6 +1806,156 @@ void run_router_pair_tests() {
 }
 } // namespace
 
+void test_snapshot_transport_round_trip() {
+    nstu::control::SnapshotFrame snapshot{
+        .width = 1280,
+        .height = 720,
+        .captured_at_unix_milliseconds = 1,
+        .jpeg = std::vector<std::byte>(
+            nstu::control::kMaximumSnapshotTransportJpegBytes, std::byte{0x5a}),
+    };
+    const auto payload = nstu::control::encode_snapshot_frame(snapshot);
+    assert(payload.size() == nstu::control::kMaximumSnapshotTransportJpegBytes +
+                                 nstu::control::kSnapshotFrameHeaderBytes);
+    const auto agent_wire = nstu::client::encode_agent_message(
+        {nstu::client::AgentMessageType::snapshot_frame, payload});
+    assert(!agent_wire.empty());
+    const auto agent_message = nstu::client::decode_agent_message(agent_wire);
+    assert(agent_message.has_value());
+    assert(agent_message->type == nstu::client::AgentMessageType::snapshot_frame);
+    assert(agent_message->payload == payload);
+
+    nstu::security::Sha256Digest session_key{};
+    session_key.fill(std::byte{0x33});
+    const auto keys = nstu::control::derive_aead_session_keys(session_key);
+    assert(keys.has_value());
+    const nstu::protocol::CommandEnvelope envelope{
+        .version = nstu::protocol::kCommandVersion,
+        .type = nstu::protocol::CommandType::snapshot_frame,
+        .payload_bytes = static_cast<std::uint32_t>(agent_message->payload.size()),
+        .request_id = 1,
+    };
+    // The service unwraps IPC before forwarding the snapshot over TCP.
+    const auto wire = nstu::control::encode_authenticated_command_aead(
+        keys->client_to_server_key, keys->client_to_server_iv, envelope, 0,
+        agent_message->payload);
+    assert(!wire.empty());
+    nstu::protocol::TcpFrameParser parser;
+    std::vector<nstu::protocol::TcpFrame> frames;
+    assert(parser.feed(wire, frames));
+    assert(frames.size() == 1);
+    assert(frames[0].payload.size() == nstu::protocol::kMaxCommandPayload);
+    const auto command = nstu::control::decode_authenticated_command_aead(
+        keys->client_to_server_key, keys->client_to_server_iv, frames[0]);
+    assert(command.has_value());
+    assert(command->envelope.type == envelope.type);
+    assert(command->payload == payload);
+    const auto decoded = nstu::control::decode_snapshot_frame(command->payload);
+    assert(decoded.has_value());
+    assert(decoded->width == snapshot.width);
+    assert(decoded->height == snapshot.height);
+    assert(decoded->captured_at_unix_milliseconds ==
+           snapshot.captured_at_unix_milliseconds);
+    assert(decoded->jpeg == snapshot.jpeg);
+
+    snapshot.jpeg.push_back(std::byte{0x5a});
+    assert(nstu::control::encode_snapshot_frame(snapshot).empty());
+}
+
+void test_oversized_snapshot_nonfatal_drop() {
+    nstu::client::ClientRuntimeConfig config;
+    config.server_address = "127.0.0.1";
+    config.client_id.fill(std::byte{0x44});
+    config.key_id = 10;
+    config.pre_shared_key.assign(nstu::security::kMinimumProtocolKeyBytes,
+                                 std::byte{0x55});
+    std::string error;
+    nstu::net::TcpSocket listener;
+    assert(listener.listen(0, 4, &error));
+    config.server_port = listener.local_port(&error);
+    const nstu::control::SnapshotFrame snapshot{
+        .width = 1280,
+        .height = 720,
+        .captured_at_unix_milliseconds = 1,
+        .jpeg = std::vector<std::byte>(
+            nstu::control::kMaximumSnapshotTransportJpegBytes, std::byte{0x66}),
+    };
+    const auto payload = nstu::control::encode_snapshot_frame(snapshot);
+    assert(!payload.empty());
+    std::vector<nstu::client::ClientOutboundCommand> outbound_queue{
+        {nstu::protocol::CommandType::snapshot_frame,
+         std::vector<std::byte>(payload.size() + 1, std::byte{0x77})},
+        {nstu::protocol::CommandType::snapshot_frame, payload},
+        {nstu::protocol::CommandType::heartbeat, {}},
+    };
+    std::size_t queue_index = 0;
+    std::stop_source stop_source;
+    std::thread server([&] {
+        std::string server_error;
+        auto socket = listener.accept(&server_error);
+        assert(socket.is_open());
+        assert(socket.set_io_timeouts(2000, 2000, &server_error));
+        nstu::security::ReplayProtector replay;
+        const nstu::control::KeyResolver resolver =
+            [&](const nstu::security::ClientId& id, std::uint32_t key_id)
+                -> std::optional<std::vector<std::byte>> {
+            if (id == config.client_id && key_id == config.key_id) {
+                return config.pre_shared_key;
+            }
+            return std::nullopt;
+        };
+        const auto now = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        auto session = nstu::control::server_handshake(
+            socket, resolver, replay, now, &server_error);
+        assert(session.has_value());
+        nstu::control::AuthenticatedControlChannel channel(
+            std::move(socket), std::move(*session));
+        const auto hello = channel.receive(&server_error);
+        assert(hello.has_value());
+        assert(hello->envelope.type == nstu::protocol::CommandType::hello);
+        const auto frame = channel.receive(&server_error);
+        assert(frame.has_value());
+        assert(frame->envelope.type == nstu::protocol::CommandType::snapshot_frame);
+        assert(frame->payload == payload);
+        assert(frame->sequence == hello->sequence + 1);
+        assert(frame->envelope.request_id == hello->envelope.request_id + 1);
+        const auto heartbeat = channel.receive(&server_error);
+        assert(heartbeat.has_value());
+        assert(heartbeat->envelope.type == nstu::protocol::CommandType::heartbeat);
+        assert(heartbeat->sequence == frame->sequence + 1);
+        assert(channel.send(nstu::protocol::CommandType::lock, 1, {},
+                            &server_error));
+    });
+    nstu::client::ClientConnectionOptions options;
+    options.enable_authenticated_discovery = false;
+    const bool succeeded = nstu::client::run_client_control_session(
+        config, stop_source.get_token(),
+        [] {
+            nstu::control::ClientStatusReport status;
+            status.hostname = "SNAPSHOT-DROP-PC";
+            return status;
+        },
+        [&](const nstu::control::AuthenticatedCommand& command) {
+            assert(command.envelope.type == nstu::protocol::CommandType::lock);
+            stop_source.request_stop();
+        },
+        [&]() -> std::optional<nstu::client::ClientOutboundCommand> {
+            if (queue_index == outbound_queue.size()) {
+                return std::nullopt;
+            }
+            return std::move(outbound_queue[queue_index++]);
+        },
+        &error, {}, options);
+    server.join();
+    assert(succeeded);
+    assert(error.empty());
+    assert(stop_source.stop_requested());
+    assert(queue_index == outbound_queue.size());
+    nstu::client::clear_client_runtime_config(config);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "router-shutdown-close-outcomes") { run_router_pair_tests(); return 0; }
     nstu::net::WinsockRuntime winsock;
@@ -1971,5 +2223,57 @@ int main(int argc, char** argv) {
     test_task9_real_router_restore_failure_is_closed();
     test_task9_real_router_offline_maintenance();
     test_low_priority_telemetry_scheduling();
+    test_snapshot_transport_round_trip();
+    test_oversized_snapshot_nonfatal_drop();
+    test_quiet_connection_outbound_wakeup();
+
+    {
+        const auto origin = nstu::client::map_primary_normalized_to_virtual_desktop(
+            0, 0, {0, 0, 1920, 1080}, {-1920, 0, 3840, 1080});
+        assert(origin.has_value());
+        assert(origin->x >= 32767 && origin->x <= 32776);
+        assert(origin->y == 0);
+
+        const auto bottom_right =
+            nstu::client::map_primary_normalized_to_virtual_desktop(
+                65535, 65535, {0, 0, 1920, 1080}, {-1920, 0, 3840, 1080});
+        assert(bottom_right.has_value());
+        assert(bottom_right->x == 65535);
+        assert(bottom_right->y == 65535);
+        assert(!nstu::client::map_primary_normalized_to_virtual_desktop(
+                    -1, 0, {0, 0, 1920, 1080}, {-1920, 0, 3840, 1080})
+                    .has_value());
+        assert(!nstu::client::map_primary_normalized_to_virtual_desktop(
+                    65536, 0, {0, 0, 1920, 1080}, {-1920, 0, 3840, 1080})
+                    .has_value());
+    }
+
+    {
+        constexpr std::uint16_t vk_control = 0x11;
+        constexpr std::uint16_t vk_rmenu = 0xA5;
+        constexpr std::uint16_t vk_left = 0x25;
+        nstu::client::HeldRemoteInputTracker tracker;
+        tracker.record_key_event(vk_control, false);
+        tracker.record_key_event(vk_rmenu, false);
+        tracker.record_key_event(vk_left, false);
+        tracker.record_mouse_flags(true, false, true, false);
+        tracker.record_key_event(vk_control, true);
+        tracker.record_mouse_flags(false, true, false, false);
+        const auto released = tracker.take_held_and_clear();
+        assert((released.keys == std::vector<std::uint16_t>{vk_rmenu, vk_left}));
+        assert(!released.release_left);
+        assert(released.release_right);
+        const auto empty = tracker.take_held_and_clear();
+        assert(empty.keys.empty());
+        assert(!empty.release_left && !empty.release_right);
+        assert(nstu::client::is_extended_virtual_key(vk_rmenu));
+        assert(nstu::client::is_extended_virtual_key(0x27));
+        assert(!nstu::client::is_extended_virtual_key('A'));
+    }
+
+    assert(!nstu::client::is_remote_blocked_by_exam(false, false));
+    assert(nstu::client::is_remote_blocked_by_exam(true, false));
+    assert(nstu::client::is_remote_blocked_by_exam(false, true));
+    assert(nstu::client::is_remote_blocked_by_exam(true, true));
     return 0;
 }

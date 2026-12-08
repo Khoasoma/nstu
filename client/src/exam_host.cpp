@@ -2467,10 +2467,17 @@ LRESULT CALLBACK exam_keyboard_proc(int code, WPARAM wparam, LPARAM lparam) {
         const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool recovery = alt && control && shift && key->vkCode == VK_F12;
         if (recovery) {
-            // WM_CLOSE is intentionally ignored by the kiosk window so an
-            // accidental close request cannot end an active exam. The
-            // technician recovery chord uses the explicit UI stop message.
-            PostMessageW(g_keyboard_host->window, kHostMessageExamStop, 0, 0);
+            constexpr bool kDevUnprotectedExam = (NSTU_DEV_UNPROTECTED_EXAM != 0);
+            if (is_local_exam_recovery_chord_allowed(
+                    g_keyboard_host->options.policy, kDevUnprotectedExam)) {
+                if (g_keyboard_host->window_policy.managed_lockdown && kDevUnprotectedExam) {
+                    OutputDebugStringA(
+                        "NSTU DEV (UNPROTECTED): local recovery shortcut stopped managed exam\n");
+                }
+                PostMessageW(g_keyboard_host->window, kHostMessageExamStop, 0, 0);
+            } else {
+                g_keyboard_host->telemetry.record_blocked_shortcuts();
+            }
             return 1;
         }
         const bool blocked = key->vkCode == VK_LWIN || key->vkCode == VK_RWIN ||
