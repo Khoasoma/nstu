@@ -808,7 +808,7 @@ private:
             }
             if (result == static_cast<HRESULT>(UIA_E_TIMEOUT)) {
                 const std::lock_guard lock(context->mutex);
-                const auto pending = std::find_if(context->commands.begin(), context->commands.end(), [&](const Pending& value) { return value.command.request == command.request; });
+                const auto pending = std::find_if(context->commands.begin(), context->commands.end(), [&](const Pending& entry) { return entry.command.request == command.request; });
                 if (pending != context->commands.end()) context->commands.erase(pending);
             }
             return result;

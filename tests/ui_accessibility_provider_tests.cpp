@@ -318,7 +318,7 @@ void selections_are_required_exclusive_and_report_committed_state() {
     auto expand = query<IExpandCollapseProvider>(combo.get());
     const Command collapsed = complete_request(fixture, [&] { return expand->Collapse(); }, [](Fixture& value, const std::atomic<bool>&) {
         value.nodes[2].expanded = false;
-        for (std::size_t index = 3; index <= 5; ++index) value.nodes[index].offscreen = true;
+        for (std::size_t node_index = 3; node_index <= 5; ++node_index) value.nodes[node_index].offscreen = true;
         ++value.nodes[3].generation;
     });
     require(collapsed.action == Action::collapse, "combo collapse bypassed dispatch");
@@ -776,7 +776,7 @@ void selected_popup_option_may_close_while_completion_stays_truthful() {
     const Command chosen = complete_request(fixture, [&] { return option->Select(); }, [](Fixture& value, const std::atomic<bool>&) {
         value.nodes[4].selected = false; value.nodes[5].selected = true;
         value.nodes[2].expanded = false;
-        for (std::size_t index = 3; index <= 5; ++index) value.nodes[index].offscreen = true;
+        for (std::size_t node_index = 3; node_index <= 5; ++node_index) value.nodes[node_index].offscreen = true;
         ++value.nodes[3].generation;
     });
     require(chosen.key == 6, "popup selection changed an unrelated option");

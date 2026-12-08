@@ -958,13 +958,13 @@ int main(int argc, char** argv) {
                  "Kh\xc3\xb4ng th\xe1\xbb\x83 gh\xc3\xa9p n\xe1\xbb\x91i "
                  "v\xe1\xbb\x9bi m\xc3\xa1y gi\xc3\xa1o vi\xc3\xaan",
                  "\xf0\x90\x80\x80\xf4\x8f\xbf\xbf"}) {
-            const nstu::client::AgentPairingStatus status{.outcome = 1, .detail = detail};
-            const auto payload = nstu::client::encode_agent_pairing_status(status);
+            const nstu::client::AgentPairingStatus utf8_pairing_status{.outcome = 1, .detail = detail};
+            const auto payload = nstu::client::encode_agent_pairing_status(utf8_pairing_status);
             assert(!payload.empty());
             const auto decoded = nstu::client::decode_agent_pairing_status(payload);
             assert(decoded.has_value());
-            assert(decoded->outcome == status.outcome);
-            assert(decoded->detail == status.detail);
+            assert(decoded->outcome == utf8_pairing_status.outcome);
+            assert(decoded->detail == utf8_pairing_status.detail);
         }
     }
     {

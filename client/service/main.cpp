@@ -1237,24 +1237,24 @@ void agent_pipe_loop() {
                            nstu::client::AgentMessageType::exam_programming_request) {
                     const auto request = nstu::exam::programming::decode_request(message->payload);
                     if (!request || request->workstation_policy_ready || !configured_client_id_matches(request->context.client_id)) continue;
-                    bool authorized = false, stopped = true, policy_ready = false, protected_mode = true;
+                    bool request_authorized = false, stopped = true, policy_ready = false, protected_mode = true;
                     {
                         std::scoped_lock lock(g_programming_policy_mutex);
-                        authorized = g_programming_issued_context && !g_programming_mode.empty() &&
+                        request_authorized = g_programming_issued_context && !g_programming_mode.empty() &&
                             nstu::exam::programming::validate_service_request(*request, *g_programming_issued_context);
                         stopped = g_programming_stopped;
                         protected_mode = g_programming_mode != "practice";
                         policy_ready = g_programming_mode == "practice" || (g_programming_policy_ready &&
                             std::chrono::steady_clock::now() - g_programming_policy_checked < std::chrono::seconds(30));
                     }
-                    if (!authorized) { programming_unavailable(*request, "context_unavailable"); continue; }
+                    if (!request_authorized) { programming_unavailable(*request, "context_unavailable"); continue; }
                     if (request->operation == nstu::exam::programming::Operation::ready) {
                         bool accepted = false;
                         {
                             std::scoped_lock lock(g_programming_policy_mutex);
                             if (!stopped && g_programming_ready_requests.size() < 8 &&
                                 std::none_of(g_programming_ready_requests.begin(), g_programming_ready_requests.end(),
-                                    [&](const auto& pending) { return pending.request_id == request->request_id; })) {
+                                    [&](const auto& queued_ready) { return queued_ready.request_id == request->request_id; })) {
                                 g_programming_ready_requests.push_back(*request);
                                 accepted = true;
                                 g_programming_policy_changed.notify_one();

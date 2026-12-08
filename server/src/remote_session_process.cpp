@@ -470,14 +470,14 @@ struct RemoteSessionProcess::Impl {
             if (WaitForSingleObject(child.get(), drained ? 0 : 10) == WAIT_OBJECT_0)
                 break;
             bool should_stop = false;
-            RemoteSessionStopReason requested = RemoteSessionStopReason::explicit_stop;
+            RemoteSessionStopReason loop_stop_reason = RemoteSessionStopReason::explicit_stop;
             {
                 std::scoped_lock lock(mutex);
                 should_stop = stop_requested;
-                requested = stop_reason;
+                loop_stop_reason = stop_reason;
                 if (should_stop && current.state != RemoteSessionState::stopping) {
                     current.state = RemoteSessionState::stopping;
-                    events.push_back({RemoteSessionState::stopping, requested,
+                    events.push_back({RemoteSessionState::stopping, loop_stop_reason,
                                       current.client_id, std::nullopt, {}});
                 }
             }
